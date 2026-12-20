@@ -274,3 +274,24 @@ def test_cluster_aware_governor_v9_end_to_end_with_meta_clusters() -> None:
     )
     assert len(scores) > 0
     assert scores.min() >= 0.0 and scores.max() <= 1.0
+
+
+def test_compute_aligned_factor_excess_deterministic_and_aligned():
+    from alpha_governor.allocator.v9_cluster_governor import (
+        compute_aligned_factor_excess,
+    )
+
+    rng = np.random.default_rng(7)
+    syms = [f"S{i:03d}" for i in range(60)]
+    ind_map = {s: f"IND_{i % 6}" for i, s in enumerate(syms)}
+    clu_map = {s: i % 4 for i, s in enumerate(syms)}
+    ff = pd.DataFrame({"f_good": rng.normal(size=60), "f_noise": rng.normal(size=60)}, index=syms)
+    # Forward returns strictly correlate with f_good within each industry/cluster
+    fwd = pd.Series(0.02 * ff["f_good"] + rng.normal(scale=0.005, size=60), index=syms)
+    mv = pd.Series(np.linspace(1e9, 1e11, 60), index=syms)
+
+    l1, v1 = compute_aligned_factor_excess(ff, fwd, ind_map, clu_map, cluster_blend=0.25, total_mv_rmb=mv)
+    l2, v2 = compute_aligned_factor_excess(ff, fwd, ind_map, clu_map, cluster_blend=0.25, total_mv_rmb=mv)
+    assert l1 == l2 and v1 == v2
+    assert l1["f_good"] > 0.01
+    assert v1["f_good"] > 0.01

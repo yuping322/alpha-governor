@@ -19,6 +19,7 @@ from .v9_cluster_governor import (
     V9ExecutionConfig,
     V9GovernorConfig,
     build_buffered_weights_v9,
+    compute_aligned_factor_excess,
 )
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "build_buffered_weights_v8",
     "build_buffered_weights_v9",
     "build_static9_invvol_ir_weights",
+    "compute_aligned_factor_excess",
     "compute_shrunk_ir",
     "project_capped_weights",
     "resolve_family_map",

@@ -22,6 +22,7 @@ from alpha_governor.allocator.v9_cluster_governor import (
     V9ExecutionConfig,
     V9GovernorConfig,
     build_buffered_weights_v9,
+    compute_aligned_factor_excess,
 )
 from alpha_governor.clustering.stock_cluster import (
     META_HIGH_VOL,
@@ -97,7 +98,7 @@ def load_zz800_parquet_dataset(data_dir: str) -> dict[str, object]:
     # Load sd (daily OHLCV) filtered to ZZ800
     sd_parts = []
     for path in sorted(glob.glob(os.path.join(data_dir, "sd_*.parquet"))):
-        df = pd.read_parquet(path, columns=["symbol", "date", "close", "volume", "amount", "pct_change"])
+        df = pd.read_parquet(path, columns=["symbol", "date", "close", "volume", "amount"])
         df = df[df["symbol"].isin(zz800_set)]
         if not df.empty:
             sd_parts.append(df)
@@ -120,13 +121,24 @@ def load_zz800_parquet_dataset(data_dir: str) -> dict[str, object]:
     sd["adj_factor"] = sd.groupby("symbol")["adj_factor"].ffill().fillna(1.0)
     sd["qfq_close"] = sd["close"].astype(np.float64) * sd["adj_factor"].astype(np.float64)
 
-    # Load sv (daily basic) filtered to ZZ800
+    # Load sv (daily basic) filtered to ZZ800 (supports both Tushare and JQ historical schemas)
+    import pyarrow.parquet as pq
     sv_parts = []
     for path in sorted(glob.glob(os.path.join(data_dir, "sv_*.parquet"))):
-        df = pd.read_parquet(path, columns=["symbol", "date", "turnover_rate", "pe_ttm", "pb_ratio", "dv_ttm", "total_mv"])
-        df = df[df["symbol"].isin(zz800_set)]
-        if not df.empty:
-            sv_parts.append(df)
+        avail = set(pq.read_schema(path).names)
+        want = [c for c in ["symbol", "date", "turnover_rate", "turnover_ratio", "pe_ttm", "pb_ratio", "dv_ttm", "total_mv", "market_cap"] if c in avail]
+        df = pd.read_parquet(path, columns=want)
+        df = df[df["symbol"].isin(zz800_set)].copy()
+        if df.empty:
+            continue
+        if "turnover_rate" not in df.columns and "turnover_ratio" in df.columns:
+            df["turnover_rate"] = df["turnover_ratio"]
+        if "total_mv" not in df.columns and "market_cap" in df.columns:
+            mv = df["market_cap"].astype(np.float64)
+            if float(np.nanmedian(mv)) > 1e8:
+                mv = mv / 1e4
+            df["total_mv"] = mv
+        sv_parts.append(df[["symbol", "date", "turnover_rate", "pe_ttm", "pb_ratio", "dv_ttm", "total_mv"]])
     sv = pd.concat(sv_parts, ignore_index=True)
     sv["date"] = pd.to_datetime(sv["date"])
     sv = sv.drop_duplicates(subset=["date", "symbol"])
@@ -194,7 +206,7 @@ def _get_pit_members(dt: pd.Timestamp, pit_dates: list[pd.Timestamp], pit_member
     return pit_members[eligible[-1]]
 
 
-def run_ablation(dataset: dict[str, object], one_way_cost_bps: float = 15.5) -> pd.DataFrame:
+def run_ablation(dataset: dict[str, object], one_way_cost_bps: float = 15.5, align_attribution: bool = True) -> pd.DataFrame:
     """Run B0 / E1 / E2 / E3 ablation with strict PIT clustering and monthly 20d rebalancing."""
     dates: pd.DatetimeIndex = dataset["dates"]  # type: ignore[assignment]
     ret_w: pd.DataFrame = dataset["ret_w"]  # type: ignore[assignment]
@@ -243,21 +255,34 @@ def run_ablation(dataset: dict[str, object], one_way_cost_bps: float = 15.5) -> 
         fwd20 = (1.0 + ret_w.iloc[idx + 1 : idx + 21][elig].fillna(0.0)).prod(axis=0) - 1.0
         univ_mean = float(fwd20.mean())
 
-        l_row, v_row = {}, {}
+        if align_attribution:
+            l_row, v_row = compute_aligned_factor_excess(
+                ff,
+                fwd20,
+                industry_map=industry_map,
+                cluster_map=snap.cluster_map,
+                cluster_blend=0.25,
+                total_mv_rmb=mv_rmb_w.loc[dt, elig],
+                weighting_mode="sqrt_cap",
+                top_frac=0.20,
+            )
+        else:
+            l_row, v_row = {}, {}
         ml_row = {META_LOW_VOL: {}, META_HIGH_VOL: {}}
         mv_row = {META_LOW_VOL: {}, META_HIGH_VOL: {}}
         for f in FACTOR_IDS:
             s = ff[f].dropna()
-            if len(s) < 10:
-                l_row[f] = 0.0
-                v_row[f] = 0.0
-            else:
-                k = max(2, int(len(s) * 0.20))
-                order = s.sort_values(ascending=False, kind="mergesort")
-                top_r = float(fwd20.reindex(order.index[:k]).mean())
-                bot_r = float(fwd20.reindex(order.index[-k:]).mean())
-                l_row[f] = top_r - univ_mean
-                v_row[f] = univ_mean - bot_r
+            if not align_attribution:
+                if len(s) < 10:
+                    l_row[f] = 0.0
+                    v_row[f] = 0.0
+                else:
+                    k = max(2, int(len(s) * 0.20))
+                    order = s.sort_values(ascending=False, kind="mergesort")
+                    top_r = float(fwd20.reindex(order.index[:k]).mean())
+                    bot_r = float(fwd20.reindex(order.index[-k:]).mean())
+                    l_row[f] = top_r - univ_mean
+                    v_row[f] = univ_mean - bot_r
 
             for m_key in (META_LOW_VOL, META_HIGH_VOL):
                 m_syms = [sym for sym in s.index if snap.meta_cluster_map.get(sym) == m_key]
@@ -415,10 +440,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Alpha-Governor v9 B0/E1/E2/E3 Ablation Runner")
     parser.add_argument("--data-dir", type=str, required=True, help="Directory with FullA Parquet files")
     parser.add_argument("--cost-bps", type=float, default=15.5, help="One-way transaction cost in bps")
+    parser.add_argument("--raw-attribution", action="store_true", help="Use raw equal-weight attribution instead of execution-aligned attribution")
     args = parser.parse_args()
 
     dataset = load_zz800_parquet_dataset(args.data_dir)
-    res = run_ablation(dataset, one_way_cost_bps=args.cost_bps)
+    res = run_ablation(dataset, one_way_cost_bps=args.cost_bps, align_attribution=not args.raw_attribution)
     print(res.to_string(index=False))
 
 

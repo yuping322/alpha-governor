@@ -547,3 +547,74 @@ def build_buffered_weights_v9(
             final_w /= max(float(final_w.sum()), 1e-12)
 
     return {sym: float(final_w[i]) for i, sym in enumerate(selected)}
+
+
+def compute_aligned_factor_excess(
+    factor_frame: pd.DataFrame,
+    forward_returns: pd.Series,
+    industry_map: Mapping[str, str],
+    cluster_map: Mapping[str, int],
+    *,
+    cluster_blend: float = 0.25,
+    min_group_size: int = 3,
+    total_mv_rmb: pd.Series | None = None,
+    weighting_mode: Literal["sqrt_cap", "equal"] = "sqrt_cap",
+    top_frac: float = 0.20,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute execution-aligned causal factor long/veto excess returns.
+
+    Evaluates each factor in the exact same blended industry+cluster neutralized space
+    and portfolio weighting scheme (`sqrt_cap` or `equal`) that the executor trades,
+    eliminating train-serve attribution mismatch.
+    """
+    if factor_frame.empty:
+        return {}, {}
+
+    aligned_ff = blend_industry_and_cluster_neutralization(
+        factor_frame,
+        industry_map=industry_map,
+        cluster_map=cluster_map,
+        cluster_blend=cluster_blend,
+        min_group_size=min_group_size,
+    )
+    elig = list(aligned_ff.index)
+    fwd = forward_returns.reindex(elig).astype(np.float64)
+
+    if weighting_mode == "sqrt_cap" and total_mv_rmb is not None:
+        mv_s = total_mv_rmb.reindex(elig).astype(np.float64)
+        med = float(np.nanmedian(mv_s.to_numpy(dtype=np.float64)))
+        if not np.isfinite(med) or med <= 0.0:
+            med = 1e9
+        w_base = np.sqrt(mv_s.fillna(med).clip(lower=1e8))
+    else:
+        w_base = pd.Series(1.0, index=elig, dtype=np.float64)
+
+    valid_u = fwd.notna()
+    if int(valid_u.sum()) == 0:
+        return {str(c): 0.0 for c in aligned_ff.columns}, {str(c): 0.0 for c in aligned_ff.columns}
+
+    uw = w_base.loc[valid_u]
+    uw = uw / float(uw.sum())
+    univ_mean = float((fwd.loc[valid_u] * uw).sum())
+
+    long_ex: dict[str, float] = {}
+    veto_ex: dict[str, float] = {}
+    for col in aligned_ff.columns:
+        s = aligned_ff[col].dropna()
+        s = s.loc[s.index.intersection(fwd.dropna().index)]
+        if len(s) < 10:
+            long_ex[str(col)] = 0.0
+            veto_ex[str(col)] = 0.0
+            continue
+        k = max(2, int(len(s) * float(top_frac)))
+        order = s.sort_values(ascending=False, kind="mergesort")
+        top_idx = order.index[:k]
+        bot_idx = order.index[-k:]
+        wt = w_base.reindex(top_idx)
+        wt = wt / float(wt.sum())
+        wb = w_base.reindex(bot_idx)
+        wb = wb / float(wb.sum())
+        long_ex[str(col)] = float((fwd.reindex(top_idx) * wt).sum()) - univ_mean
+        veto_ex[str(col)] = univ_mean - float((fwd.reindex(bot_idx) * wb).sum())
+
+    return long_ex, veto_ex
