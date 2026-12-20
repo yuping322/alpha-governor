@@ -1,4 +1,4 @@
-"""Multi-horizon factor evaluation, redundancy clustering, admission, and lifecycle management."""
+"""Multi-horizon factor evaluation, redundancy clustering, crowding, admission, and lifecycle."""
 
 from .admission import (
     AdmissionConfig,
@@ -14,6 +14,12 @@ from .clustering import (
     find_redundant_pairs,
     gram_schmidt_orthogonalize,
 )
+from .crowding import (
+    CrowdingConfig,
+    apply_crowding_discount,
+    compute_causal_crowding_percentile,
+    compute_cross_sectional_crowding_raw,
+)
 from .lifecycle import (
     FactorState,
     LifecycleConfig,
@@ -28,11 +34,15 @@ from .metrics import (
 __all__ = [
     "AdmissionConfig",
     "AdmissionResult",
+    "CrowdingConfig",
     "FactorState",
     "LifecycleConfig",
     "LifecycleManager",
+    "apply_crowding_discount",
+    "compute_causal_crowding_percentile",
     "compute_correlation_penalty",
     "compute_cross_sectional_corr",
+    "compute_cross_sectional_crowding_raw",
     "compute_daily_rank_ic",
     "compute_marginal_ic",
     "compute_top_overlap",
