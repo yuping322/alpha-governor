@@ -1,0 +1,39 @@
+universe_id: "ZZ800"
+name: "CSI 800 (CSI 300 + CSI 500)"
+market: "CN_A_SHARE"
+version: "1.1.0"
+
+eligibility:
+  min_listing_days: 180
+  min_daily_amount_cny: 10000000.0
+  require_tradable: true
+
+exclusions:
+  exclude_st: true
+  exclude_star_st: true
+  exclude_delisting_warning: true
+  exclude_suspended: true
+  limit_move_gate:
+    enabled: true
+    block_buy_at_limit_up: true
+    block_sell_at_limit_down: true
+    main_board_limit_pct: 0.095
+    chinext_star_limit_pct: 0.195
+  forensics_gate:
+    enabled: true
+    action: "VETO"
+    description: "Hard VETO exclusion for financial forensics red flags (adverse/qualified audit, negative equity, extreme pledge/receivable risk, regulatory sanction)."
+    veto_flags:
+      - "forensics_veto"
+      - "audit_qualified_or_adverse"
+      - "negative_net_equity"
+      - "regulatory_investigation"
+
+transaction_costs:
+  total_one_way_bps: 15.5
+  breakdown_bps:
+    commission_bps: 2.0
+    stamp_duty_bps: 2.5
+    transfer_and_exchange_fee_bps: 0.5
+    slippage_and_impact_bps: 10.5
+  notes: "Stamp duty (5.0 bps sell-only in CN A-shares) amortized to 2.5 bps one-way equivalent; total one-way cost = 15.5 bps."

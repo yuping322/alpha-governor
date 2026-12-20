@@ -1,0 +1,245 @@
+"""1-day SF01 execution overlay for new buy tie-breaking, overextension veto, and pending exits."""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable, Mapping
+
+import numpy as np
+import pandas as pd
+
+
+class ExecutionOverlay1d:
+    """Applies daily SF01 short-term timing signals strictly to new buy candidates.
+
+    Design guarantees:
+    - Never forces sales of existing holdings based on 1-day SF01 noise.
+    - Rejects (vetoes) new buy candidates in the bottom ``veto_bottom_pct`` of
+      cross-sectional SF01 scores (intraday-overextended / unfavorable entry).
+    - Applies SF01 only as a bounded tie-breaker / micro-adjustment (``overlay_weight``)
+      among non-vetoed new buy candidates.
+    - Tracks ``pending_exits`` for positions targeted for exit that are temporarily
+      untradable (e.g., suspended or limit-down) so they are liquidated once tradable.
+    """
+
+    def __init__(
+        self,
+        overlay_weight: float = 0.15,
+        veto_bottom_pct: float = 0.10,
+    ) -> None:
+        if not (0.0 <= overlay_weight <= 1.0):
+            raise ValueError(f"overlay_weight must be in [0, 1], got {overlay_weight}")
+        if not (0.0 <= veto_bottom_pct < 1.0):
+            raise ValueError(f"veto_bottom_pct must be in [0, 1), got {veto_bottom_pct}")
+        self.overlay_weight: float = float(overlay_weight)
+        self.veto_bottom_pct: float = float(veto_bottom_pct)
+        self.pending_exits: set[str] = set()
+
+    @staticmethod
+    def _extract_held_set(
+        existing_holdings: Mapping[str, float] | Iterable[str] | None,
+    ) -> set[str]:
+        if existing_holdings is None:
+            return set()
+        if isinstance(existing_holdings, Mapping):
+            return {
+                str(sym)
+                for sym, w in existing_holdings.items()
+                if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+            }
+        return {str(sym) for sym in existing_holdings}
+
+    def get_vetoed_candidates(
+        self,
+        sf01_scores: pd.Series | None,
+        existing_holdings: Mapping[str, float] | Iterable[str] | None = None,
+    ) -> set[str]:
+        """Return new buy candidates falling in the bottom ``veto_bottom_pct`` of SF01."""
+        if sf01_scores is None or sf01_scores.empty or self.veto_bottom_pct <= 0.0:
+            return set()
+
+        scores = sf01_scores.copy()
+        scores.index = scores.index.astype(str)
+        valid = scores.dropna()
+        if valid.empty:
+            return set()
+
+        held = self._extract_held_set(existing_holdings)
+        pct_rank = valid.rank(pct=True, method="average")
+        vetoed = {
+            str(sym)
+            for sym, rank_val in pct_rank.items()
+            if str(sym) not in held and float(rank_val) <= self.veto_bottom_pct
+        }
+        return vetoed
+
+    def adjust_buy_scores(
+        self,
+        base_alpha: pd.Series,
+        sf01_scores: pd.Series | None,
+        existing_holdings: Mapping[str, float] | Iterable[str] | None = None,
+    ) -> tuple[pd.Series, set[str]]:
+        """Apply SF01 tie-breaker and bottom-percentile veto to new buy candidates only.
+
+        Existing holdings keep their exact ``base_alpha`` scores untouched.
+        Vetoed new buy candidates receive ``np.nan`` so the optimizer skips them.
+        """
+        adjusted = base_alpha.copy().astype(float)
+        adjusted.index = adjusted.index.astype(str)
+
+        if sf01_scores is None or sf01_scores.empty:
+            return adjusted, set()
+
+        held = self._extract_held_set(existing_holdings)
+        vetoed = self.get_vetoed_candidates(sf01_scores, held)
+
+        sf01 = sf01_scores.copy().astype(float)
+        sf01.index = sf01.index.astype(str)
+        valid_sf01 = sf01.dropna()
+        if valid_sf01.empty:
+            return adjusted, vetoed
+
+        # Scale SF01 adjustment to base_alpha dispersion so held vs new stay comparable.
+        base_valid = adjusted.dropna()
+        base_std = float(base_valid.std(ddof=0)) if len(base_valid) > 1 else 1.0
+        if not math.isfinite(base_std) or base_std <= 1e-12:
+            base_std = 1.0
+
+        # Centered percentile rank in [-1, +1] acts as a bounded, outlier-safe tie-breaker.
+        sf01_centered = (valid_sf01.rank(pct=True, method="average") - 0.5) * 2.0
+
+        for sym in adjusted.index:
+            if sym in held:
+                continue
+            if sym in vetoed:
+                adjusted.loc[sym] = np.nan
+            elif sym in sf01_centered.index and math.isfinite(float(adjusted.loc[sym])):
+                adjusted.loc[sym] = (
+                    float(adjusted.loc[sym])
+                    + self.overlay_weight * base_std * float(sf01_centered.loc[sym])
+                )
+
+        return adjusted, vetoed
+
+    def reconcile_execution(
+        self,
+        target_weights: Mapping[str, float],
+        current_weights: Mapping[str, float] | None,
+        tradable_mask: pd.Series,
+        sf01_scores: pd.Series | None = None,
+    ) -> dict[str, float]:
+        """Reconcile target weights against tradability, pending exits, and SF01 buy veto.
+
+        - Existing holdings targeted for exit (or already in ``pending_exits``) are sold if
+          tradable; otherwise they remain held and are recorded in ``self.pending_exits``.
+        - Existing holdings kept in ``target_weights`` are never vetoed by SF01.
+        - New buy candidates in the bottom ``veto_bottom_pct`` of SF01 are skipped.
+        - Non-vetoed new buy candidates receive a micro-adjustment proportional to
+          ``overlay_weight`` and are scaled within remaining available capital.
+        """
+        current = {
+            str(sym): float(w)
+            for sym, w in (current_weights or {}).items()
+            if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+        }
+        target = {
+            str(sym): float(w)
+            for sym, w in (target_weights or {}).items()
+            if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+        }
+
+        mask = tradable_mask.copy() if tradable_mask is not None else pd.Series(dtype=bool)
+        mask.index = mask.index.astype(str)
+
+        def _is_tradable(sym: str) -> bool:
+            return bool(mask.get(sym, False))
+
+        # Prune stale pending_exits that are no longer held.
+        self.pending_exits.intersection_update(current.keys())
+
+        vetoed_buys = self.get_vetoed_candidates(sf01_scores, existing_holdings=current)
+
+        # Prepare centered SF01 micro-adjustment for new buy candidates.
+        sf01_centered: pd.Series = pd.Series(dtype=float)
+        if sf01_scores is not None and not sf01_scores.empty:
+            sf01 = sf01_scores.copy().astype(float)
+            sf01.index = sf01.index.astype(str)
+            valid_sf01 = sf01.dropna()
+            if not valid_sf01.empty:
+                sf01_centered = (valid_sf01.rank(pct=True, method="average") - 0.5) * 2.0
+
+        locked_weights: dict[str, float] = {}
+        tradable_targets: dict[str, float] = {}
+
+        # 1. Process existing holdings and pending exits.
+        for sym, curr_w in current.items():
+            wants_exit = (sym not in target) or (sym in self.pending_exits)
+            if wants_exit:
+                if _is_tradable(sym):
+                    self.pending_exits.discard(sym)
+                else:
+                    locked_weights[sym] = curr_w
+                    self.pending_exits.add(sym)
+            else:
+                if _is_tradable(sym):
+                    tradable_targets[sym] = target[sym]
+                else:
+                    locked_weights[sym] = curr_w
+
+        # 2. Process new buy candidates (SF01 veto + micro-adjustment).
+        for sym, targ_w in target.items():
+            if sym in current:
+                continue
+            if not _is_tradable(sym):
+                continue
+            if sym in vetoed_buys:
+                continue
+
+            adj_w = targ_w
+            if sym in sf01_centered.index and self.overlay_weight > 0.0:
+                multiplier = max(0.5, 1.0 + self.overlay_weight * float(sf01_centered.loc[sym]))
+                adj_w = targ_w * multiplier
+            tradable_targets[sym] = adj_w
+
+        # 3. Combine locked positions and tradable targets within total capital <= 1.0.
+        locked_total = sum(locked_weights.values())
+        available_budget = max(0.0, 1.0 - locked_total)
+        tradable_total = sum(tradable_targets.values())
+
+        executed: dict[str, float] = dict(locked_weights)
+        if tradable_total > 1e-12 and available_budget > 1e-12:
+            if tradable_total > available_budget:
+                scale = available_budget / tradable_total
+            else:
+                scale = 1.0
+            for sym, w in tradable_targets.items():
+                executed[sym] = w * scale
+
+        return {sym: float(w) for sym, w in executed.items() if w > 1e-12}
+
+    def process_pending_exits(
+        self,
+        current_weights: Mapping[str, float],
+        tradable_mask: pd.Series,
+    ) -> tuple[dict[str, float], list[str]]:
+        """Liquidate any pending exits that have become tradable on a non-rebalance day."""
+        updated = {
+            str(sym): float(w)
+            for sym, w in (current_weights or {}).items()
+            if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+        }
+        mask = tradable_mask.copy() if tradable_mask is not None else pd.Series(dtype=bool)
+        mask.index = mask.index.astype(str)
+
+        self.pending_exits.intersection_update(updated.keys())
+        executed_exits: list[str] = []
+
+        for sym in sorted(self.pending_exits):
+            if bool(mask.get(sym, False)):
+                updated.pop(sym, None)
+                executed_exits.append(sym)
+
+        for sym in executed_exits:
+            self.pending_exits.discard(sym)
+
+        return updated, executed_exits
