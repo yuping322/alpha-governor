@@ -1,4 +1,9 @@
-"""5-state factor lifecycle state machine with hysteresis and emergency isolation."""
+"""Operational 5-state factor lifecycle state machine with hysteresis and emergency isolation.
+
+Distinct from the stateless research diagnostic ``factor_evaluation.evaluate_factor_lifecycle``
+(which produces a 4-state historical series over realized ICs), this manager maintains
+stateful dwell-time hysteresis and emergency data-health isolation for live governance.
+"""
 
 from __future__ import annotations
 

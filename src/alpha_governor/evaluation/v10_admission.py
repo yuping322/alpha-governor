@@ -150,13 +150,23 @@ class V10AdmissionVerdict:
         }
 
 
+from factor_evaluation import (
+    circular_shift_placebo as _fe_circular_shift_placebo,
+    cross_section_shift_placebo as _fe_cs_shift_placebo,
+    detect_zero_inflation as _fe_detect_zero_inflation,
+)
+
+
 def detect_zero_inflation(panel: pd.DataFrame, eps: float = 1e-12) -> float:
-    """Return fraction of finite observations equal to zero (Fix #16)."""
-    arr = panel.to_numpy(dtype=np.float64)
-    fin = arr[np.isfinite(arr)]
-    if fin.size == 0:
+    """Return fraction of finite observations equal to zero via ``factor_evaluation`` (Fix #16)."""
+    if panel.empty:
         return 0.0
-    return float(np.mean(np.abs(fin) <= eps))
+    if eps > 0.0:
+        cleaned = panel.where(panel.abs() > eps, 0.0).where(panel.notna())
+    else:
+        cleaned = panel
+    res = _fe_detect_zero_inflation(cleaned, min_cross_section=1)
+    return float(res.mean_zero_ratio) if np.isfinite(res.mean_zero_ratio) else 0.0
 
 
 def fast_circular_shift_placebo(
@@ -166,26 +176,18 @@ def fast_circular_shift_placebo(
     min_obs: int = 25,
     n_shifts: int = 25,
 ) -> float:
-    """Zero-RNG vectorized circular date-shift placebo p-value."""
-    f_arr = oriented_panel.to_numpy(dtype=np.float64)
-    r_arr = fwd_ret_panel.to_numpy(dtype=np.float64)
-    t_len = f_arr.shape[0]
-    if t_len < 6 or not np.isfinite(obs_abs_ic):
+    """Delegate zero-RNG circular date-shift placebo to ``factor_evaluation``."""
+    if len(oriented_panel) < 6 or not np.isfinite(obs_abs_ic):
         return 1.0
-    offsets = [k for k in range(2, t_len - 1)]
-    if not offsets:
-        return 1.0
-    if len(offsets) > n_shifts:
-        step = max(1, len(offsets) // n_shifts)
-        offsets = offsets[::step][:n_shifts]
-    exceed = 0
-    for shift in offsets:
-        r_sh = np.roll(r_arr, shift, axis=0)
-        ics = [_safe_row_spearman(f_arr[i], r_sh[i], min_obs) for i in range(t_len)]
-        valid = [x for x in ics if np.isfinite(x)]
-        if valid and abs(float(np.mean(valid))) >= obs_abs_ic:
-            exceed += 1
-    return float((exceed + 1) / (len(offsets) + 1))
+    res = _fe_circular_shift_placebo(
+        oriented_panel,
+        fwd_ret_panel,
+        n_shifts=n_shifts,
+        min_shift=2,
+        min_cross_section=max(2, min_obs),
+        method="rank",
+    )
+    return float(res.p_value) if np.isfinite(res.p_value) else 1.0
 
 
 def fast_cs_block_placebo(
@@ -195,24 +197,17 @@ def fast_cs_block_placebo(
     min_obs: int = 25,
     n_shifts: int = 25,
 ) -> float:
-    """Zero-RNG cross-sectional column-shift placebo (safe for slow factors, Fix #2)."""
-    f_arr = oriented_panel.to_numpy(dtype=np.float64)
-    r_arr = fwd_ret_panel.to_numpy(dtype=np.float64)
-    t_len, n_cols = f_arr.shape
-    if t_len < 4 or n_cols < min_obs or not np.isfinite(obs_abs_ic):
+    """Delegate zero-RNG cross-sectional column-shift placebo to ``factor_evaluation`` (Fix #2)."""
+    if len(oriented_panel) < 4 or oriented_panel.shape[1] < max(3, min_obs) or not np.isfinite(obs_abs_ic):
         return 1.0
-    stride = max(1, n_cols // (n_shifts + 2))
-    shifts = [k * stride for k in range(1, n_shifts + 1) if (k * stride) % n_cols != 0]
-    if not shifts:
-        return 1.0
-    exceed = 0
-    for s in shifts:
-        r_sh = np.roll(r_arr, s, axis=1)
-        ics = [_safe_row_spearman(f_arr[i], r_sh[i], min_obs) for i in range(t_len)]
-        valid = [x for x in ics if np.isfinite(x)]
-        if valid and abs(float(np.mean(valid))) >= obs_abs_ic:
-            exceed += 1
-    return float((exceed + 1) / (len(shifts) + 1))
+    res = _fe_cs_shift_placebo(
+        oriented_panel,
+        fwd_ret_panel,
+        n_shifts=n_shifts,
+        min_cross_section=max(2, min_obs),
+        method="rank",
+    )
+    return float(res.p_value) if np.isfinite(res.p_value) else 1.0
 
 
 def _evaluate_binary_event_tail(

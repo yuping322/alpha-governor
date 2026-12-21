@@ -23,9 +23,9 @@ from ..clustering.stock_cluster import (
     UNCLUSTERED_LABEL,
     blend_industry_and_cluster_neutralization,
 )
-from ..evaluation.crowding import apply_crowding_discount
 from ..evaluation.lifecycle import LifecycleManager
 from ..portfolio.execution_overlay import ExecutionOverlay1d
+from .weights import apply_crowding_discount
 from .v8_governor import (
     AsymmetricGovernorV8,
     V8GovernorConfig,

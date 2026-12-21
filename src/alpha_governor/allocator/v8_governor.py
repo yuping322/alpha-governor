@@ -19,7 +19,7 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from alpha_governor.evaluation.clustering import compute_correlation_penalty
+from alpha_governor.allocator.weights import compute_correlation_penalty
 from alpha_governor.evaluation.lifecycle import LifecycleManager
 from alpha_governor.portfolio.execution_overlay import ExecutionOverlay1d
 

@@ -161,33 +161,11 @@ def compute_causal_crowding_percentile(
     return pd.Series(pcts, index=cols, dtype=np.float64)
 
 
-def apply_crowding_discount(
-    weights: pd.Series,
-    crowding_pct: pd.Series | None,
-    discount_start_pct: float = 0.80,
-    max_discount: float = 0.35,
-) -> pd.Series:
-    """Apply smooth piecewise-linear crowding discount to factor weights.
+from ..allocator.weights import apply_crowding_discount
 
-    Factors with crowding percentile <= ``discount_start_pct`` are untouched.
-    Above ``discount_start_pct``, weights are linearly scaled down up to
-    ``max_discount`` (never zeroed out) and renormalized to preserve sum.
-    """
-    w = weights.astype(np.float64).copy()
-    if w.empty or crowding_pct is None or crowding_pct.empty:
-        return w
-    if not (0.0 <= discount_start_pct < 1.0):
-        raise ValueError(f"discount_start_pct must be in [0, 1), got {discount_start_pct}")
-    if not (0.0 <= max_discount < 1.0):
-        raise ValueError(f"max_discount must be in [0, 1), got {max_discount}")
-
-    c_pct = crowding_pct.reindex(w.index).fillna(0.5).clip(0.0, 1.0)
-    excess = ((c_pct - discount_start_pct) / (1.0 - discount_start_pct)).clip(0.0, 1.0)
-    multipliers = 1.0 - max_discount * excess
-
-    orig_sum = float(w.sum())
-    discounted = w * multipliers
-    new_sum = float(discounted.sum())
-    if orig_sum > 1e-12 and new_sum > 1e-12:
-        discounted = discounted * (orig_sum / new_sum)
-    return discounted.astype(np.float64)
+__all__ = [
+    "CrowdingConfig",
+    "apply_crowding_discount",
+    "compute_causal_crowding_percentile",
+    "compute_cross_sectional_crowding_raw",
+]
