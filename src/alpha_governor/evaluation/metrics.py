@@ -23,10 +23,15 @@ def _resolve_date_level(index: pd.Index) -> str | int:
 
 
 def _spearman_corr_1d(x: np.ndarray, y: np.ndarray) -> float:
-    """Delegate 1D Spearman rank correlation to ``factor_evaluation.spearman_1d``."""
-    if x.size < _MIN_CROSS_SECTION_OBS or y.size != x.size:
+    """Delegate 1D Spearman rank correlation with NaN filtering to ``factor_evaluation.spearman_1d``."""
+    arr_x = np.asarray(x, dtype=np.float64)
+    arr_y = np.asarray(y, dtype=np.float64)
+    if arr_x.size != arr_y.size:
         return float("nan")
-    return float(spearman_1d(x, y))
+    mask = np.isfinite(arr_x) & np.isfinite(arr_y)
+    if int(mask.sum()) < _MIN_CROSS_SECTION_OBS:
+        return float("nan")
+    return float(spearman_1d(arr_x[mask], arr_y[mask]))
 
 
 def compute_daily_rank_ic(

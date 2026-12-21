@@ -72,10 +72,15 @@ from factor_evaluation import (
 
 
 def _safe_spearman_corr(a: pd.Series, b: pd.Series) -> float:
-    """Delegate Spearman correlation to ``factor_evaluation.spearman_1d``."""
+    """Delegate Spearman correlation with finite pair filtering to ``factor_evaluation.spearman_1d``."""
     if len(a) < 5 or len(b) != len(a):
         return float("nan")
-    val = spearman_1d(a.to_numpy(dtype=np.float64), b.to_numpy(dtype=np.float64))
+    arr_a = a.to_numpy(dtype=np.float64)
+    arr_b = b.to_numpy(dtype=np.float64)
+    mask = np.isfinite(arr_a) & np.isfinite(arr_b)
+    if int(mask.sum()) < 5:
+        return float("nan")
+    val = spearman_1d(arr_a[mask], arr_b[mask])
     return float(val) if np.isfinite(val) else float("nan")
 
 

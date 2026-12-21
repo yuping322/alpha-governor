@@ -12,32 +12,65 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
+from typing import Any
 
 import numpy as np
 import pandas as pd
-def _validate_int(value: object, name: str, *, min_value: int | None = None) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"Parameter '{name}' must be an integer, got {type(value).__name__}.")
-    result = int(value)
-    if min_value is not None and result < min_value:
-        raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
-    return result
 
 
-def _validate_float(
-    value: object,
+def _validate_real_numeric_dtype(dtype: Any, name: str) -> None:
+    if pd.api.types.is_bool_dtype(dtype) or not pd.api.types.is_numeric_dtype(dtype):
+        raise TypeError(f"Parameter '{name}' must have a real numeric dtype, got {dtype}.")
+    if pd.api.types.is_complex_dtype(dtype):
+        raise TypeError(f"Parameter '{name}' must have a real numeric dtype, got {dtype}.")
+
+
+def validate_and_sort_time_series(
+    obj: pd.Series | pd.DataFrame,
+    name: str,
+) -> pd.Series | pd.DataFrame:
+    """Validate unique index/columns, real numeric dtypes, tz-naive/non-NaT dates, and sort chronologically."""
+    if not isinstance(obj, (pd.Series, pd.DataFrame)):
+        raise TypeError(
+            f"Parameter '{name}' must be a pandas Series or DataFrame, got {type(obj).__name__}."
+        )
+    idx = obj.index
+    if not idx.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if isinstance(obj, pd.DataFrame):
+        if not obj.columns.is_unique:
+            raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
+        for col, dtype in zip(obj.columns, obj.dtypes, strict=True):
+            _validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
+    else:
+        _validate_real_numeric_dtype(obj.dtype, name)
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.tz is not None:
+            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
+        if idx.isna().any():
+            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+    if len(idx) > 1 and not idx.is_monotonic_increasing:
+        return obj.sort_index()
+    return obj
+
+
+def validate_float(
+    value: Any,
     name: str,
     *,
     min_value: float | None = None,
     min_exclusive: float | None = None,
     max_inclusive: float | None = None,
+    max_exclusive: float | None = None,
 ) -> float:
+    """Validate a finite real parameter (rejecting booleans, NaN, inf, and complex numbers)."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
     ):
         raise TypeError(f"Parameter '{name}' must be a real number, got {type(value).__name__}.")
     result = float(value)
-    if not np.isfinite(result):
+    if not math.isfinite(result):
         raise ValueError(f"Parameter '{name}' must be finite, got {result}.")
     if min_value is not None and result < min_value:
         raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
@@ -45,19 +78,29 @@ def _validate_float(
         raise ValueError(f"Parameter '{name}' must be > {min_exclusive}, got {result}.")
     if max_inclusive is not None and result > max_inclusive:
         raise ValueError(f"Parameter '{name}' must be <= {max_inclusive}, got {result}.")
+    if max_exclusive is not None and result >= max_exclusive:
+        raise ValueError(f"Parameter '{name}' must be < {max_exclusive}, got {result}.")
     return result
 
 
-def _validate_unique_axes(df: pd.DataFrame, name: str) -> None:
-    if df.index.has_duplicates:
-        raise ValueError(f"{name}.index must not contain duplicate labels.")
-    if df.columns.has_duplicates:
-        raise ValueError(f"{name}.columns must not contain duplicate labels.")
+def validate_int(value: Any, name: str, *, min_value: int) -> int:
+    """Validate an integer parameter (rejecting booleans) with a lower bound."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"Parameter '{name}' must be an integer, got {type(value).__name__}.")
+    result = int(value)
+    if result < min_value:
+        raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
+    return result
 
 
-def _validate_and_sort_time_series(df: pd.DataFrame, name: str) -> pd.DataFrame:
-    _validate_unique_axes(df, name)
-    return df.sort_index()
+def validate_unique_axes(frame: Any, name: str) -> None:
+    """Validate that a DataFrame has unique index and column labels."""
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError(f"Parameter '{name}' must be a pandas DataFrame, got {type(frame).__name__}.")
+    if not frame.index.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if not frame.columns.is_unique:
+        raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,20 +131,20 @@ def shrunk_ir_weights(
     """
     if not isinstance(ic_frame, pd.DataFrame) or ic_frame.empty:
         raise ValueError("ic_frame must be a non-empty DataFrame")
-    _validate_unique_axes(ic_frame, "ic_frame")
-    lag = _validate_int(lag, "lag", min_value=0)
+    validate_unique_axes(ic_frame, "ic_frame")
+    lag = validate_int(lag, "lag", min_value=0)
     if lag < 1:
         raise ValueError(f"lag must be >= 1 to guarantee causality, got {lag}")
-    expanding_weight = _validate_float(
+    expanding_weight = validate_float(
         expanding_weight, "expanding_weight", min_value=0.0, max_inclusive=1.0
     )
-    ema_alpha = _validate_float(ema_alpha, "ema_alpha", min_exclusive=0.0, max_inclusive=1.0)
-    rolling_window = _validate_int(rolling_window, "rolling_window", min_value=2)
-    min_periods = _validate_int(min_periods, "min_periods", min_value=2)
+    ema_alpha = validate_float(ema_alpha, "ema_alpha", min_exclusive=0.0, max_inclusive=1.0)
+    rolling_window = validate_int(rolling_window, "rolling_window", min_value=2)
+    min_periods = validate_int(min_periods, "min_periods", min_value=2)
 
     n_cols = ic_frame.shape[1]
-    min_weight = _validate_float(min_weight, "min_weight", min_value=0.0, max_inclusive=1.0)
-    max_weight = _validate_float(max_weight, "max_weight", min_exclusive=0.0, max_inclusive=1.0)
+    min_weight = validate_float(min_weight, "min_weight", min_value=0.0, max_inclusive=1.0)
+    max_weight = validate_float(max_weight, "max_weight", min_exclusive=0.0, max_inclusive=1.0)
     if min_weight > max_weight:
         raise ValueError("Invalid min_weight / max_weight bounds: min_weight > max_weight")
     if min_weight * n_cols > 1.0 + 1e-9:
@@ -109,7 +152,7 @@ def shrunk_ir_weights(
     if max_weight * n_cols < 1.0 - 1e-9:
         raise ValueError(f"max_weight ({max_weight}) * n_cols ({n_cols}) is below 1.0")
 
-    ic_sorted = _validate_and_sort_time_series(ic_frame, "ic_frame")
+    ic_sorted = validate_and_sort_time_series(ic_frame, "ic_frame")
     vals = ic_sorted.to_numpy(dtype=np.float64, copy=False)
     n_rows = vals.shape[0]
     w_out = np.empty((n_rows, n_cols), dtype=np.float64)
@@ -173,7 +216,7 @@ def cluster_capped_weights(
     """Project non-negative factor weights onto the simplex with hard cluster caps."""
     if not factor_weights:
         raise ValueError("factor_weights must be non-empty")
-    max_cluster_weight = _validate_float(
+    max_cluster_weight = validate_float(
         max_cluster_weight, "max_cluster_weight", min_exclusive=0.0, max_inclusive=1.0
     )
 
