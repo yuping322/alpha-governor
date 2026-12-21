@@ -166,7 +166,7 @@ def detect_zero_inflation(panel: pd.DataFrame, eps: float = 1e-12) -> float:
     else:
         cleaned = panel
     res = _fe_detect_zero_inflation(cleaned, min_cross_section=1)
-    return float(res.mean_zero_ratio) if np.isfinite(res.mean_zero_ratio) else 0.0
+    return float(res.pooled_zero_ratio) if np.isfinite(res.pooled_zero_ratio) else 0.0
 
 
 def fast_circular_shift_placebo(
@@ -186,6 +186,7 @@ def fast_circular_shift_placebo(
         min_shift=2,
         min_cross_section=max(2, min_obs),
         method="rank",
+        observed_override=obs_abs_ic,
     )
     return float(res.p_value) if np.isfinite(res.p_value) else 1.0
 
@@ -206,6 +207,7 @@ def fast_cs_block_placebo(
         n_shifts=n_shifts,
         min_cross_section=max(2, min_obs),
         method="rank",
+        observed_override=obs_abs_ic,
     )
     return float(res.p_value) if np.isfinite(res.p_value) else 1.0
 

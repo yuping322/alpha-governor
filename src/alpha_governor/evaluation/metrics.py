@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from factor_evaluation._groups import spearman_1d
+from factor_evaluation import spearman_1d
 
 _MIN_CROSS_SECTION_OBS = 3
 _RESIDUAL_TOL = 1e-10
@@ -23,7 +23,7 @@ def _resolve_date_level(index: pd.Index) -> str | int:
 
 
 def _spearman_corr_1d(x: np.ndarray, y: np.ndarray) -> float:
-    """Delegate 1D Spearman rank correlation to ``factor_evaluation._groups.spearman_1d``."""
+    """Delegate 1D Spearman rank correlation to ``factor_evaluation.spearman_1d``."""
     if x.size < _MIN_CROSS_SECTION_OBS or y.size != x.size:
         return float("nan")
     return float(spearman_1d(x, y))

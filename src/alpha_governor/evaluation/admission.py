@@ -67,12 +67,12 @@ from factor_evaluation import (
     circular_shift_placebo,
     factor_correlation_matrix,
     signal_quality,
+    spearman_1d,
 )
-from factor_evaluation._groups import spearman_1d
 
 
 def _safe_spearman_corr(a: pd.Series, b: pd.Series) -> float:
-    """Delegate Spearman correlation to ``factor_evaluation._groups.spearman_1d``."""
+    """Delegate Spearman correlation to ``factor_evaluation.spearman_1d``."""
     if len(a) < 5 or len(b) != len(a):
         return float("nan")
     val = spearman_1d(a.to_numpy(dtype=np.float64), b.to_numpy(dtype=np.float64))
@@ -97,12 +97,12 @@ def estimate_signal_half_life(factor_series: pd.Series, max_lag: int = 20) -> fl
     if len(wide) < 3 or wide.shape[1] == 0:
         return 0.0
 
-    # Ensure daily tz-naive unique columns for signal_quality
-    wide_clean = wide.copy()
+    # Ensure daily tz-naive unique columns and sanitize +/-inf for signal_quality
+    wide_clean = wide.replace([np.inf, -np.inf], np.nan)
     wide_clean.index = pd.date_range("2000-01-01", periods=len(wide), freq="D")
     wide_clean.columns = [str(c) for c in wide.columns]
     elig = pd.DataFrame(True, index=wide_clean.index, columns=wide_clean.columns)
-    sq = signal_quality(wide_clean, eligible=elig)
+    sq = signal_quality(wide_clean, eligible=elig, min_cross_section=5)
     rhos = sq["autocorr"].dropna()
     if rhos.empty:
         return 0.0
@@ -176,6 +176,7 @@ def _deterministic_circular_shift_placebo(
         min_shift=min_gap,
         min_cross_section=5,
         method="rank",
+        observed_override=obs_abs_ic,
     )
     if not np.isfinite(res.p_value):
         return 1.0
@@ -232,6 +233,7 @@ def evaluate_factor_admission(
                 {"__cand__": c_wide.reindex(index=cd, columns=ca), "__act__": a_wide.reindex(index=cd, columns=ca)},
                 method="spearman",
                 min_cross_section=5,
+                abs_daily=True,
             )
             r_val = float(res_c.correlation_matrix.loc["__cand__", "__act__"])
             if np.isfinite(r_val):

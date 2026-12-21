@@ -15,12 +15,49 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from factor_evaluation._validate import (
-    validate_and_sort_time_series,
-    validate_float,
-    validate_int,
-    validate_unique_axes,
-)
+def _validate_int(value: object, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"Parameter '{name}' must be an integer, got {type(value).__name__}.")
+    result = int(value)
+    if min_value is not None and result < min_value:
+        raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
+    return result
+
+
+def _validate_float(
+    value: object,
+    name: str,
+    *,
+    min_value: float | None = None,
+    min_exclusive: float | None = None,
+    max_inclusive: float | None = None,
+) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"Parameter '{name}' must be a real number, got {type(value).__name__}.")
+    result = float(value)
+    if not np.isfinite(result):
+        raise ValueError(f"Parameter '{name}' must be finite, got {result}.")
+    if min_value is not None and result < min_value:
+        raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
+    if min_exclusive is not None and result <= min_exclusive:
+        raise ValueError(f"Parameter '{name}' must be > {min_exclusive}, got {result}.")
+    if max_inclusive is not None and result > max_inclusive:
+        raise ValueError(f"Parameter '{name}' must be <= {max_inclusive}, got {result}.")
+    return result
+
+
+def _validate_unique_axes(df: pd.DataFrame, name: str) -> None:
+    if df.index.has_duplicates:
+        raise ValueError(f"{name}.index must not contain duplicate labels.")
+    if df.columns.has_duplicates:
+        raise ValueError(f"{name}.columns must not contain duplicate labels.")
+
+
+def _validate_and_sort_time_series(df: pd.DataFrame, name: str) -> pd.DataFrame:
+    _validate_unique_axes(df, name)
+    return df.sort_index()
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,20 +88,20 @@ def shrunk_ir_weights(
     """
     if not isinstance(ic_frame, pd.DataFrame) or ic_frame.empty:
         raise ValueError("ic_frame must be a non-empty DataFrame")
-    validate_unique_axes(ic_frame, "ic_frame")
-    lag = validate_int(lag, "lag", min_value=0)
+    _validate_unique_axes(ic_frame, "ic_frame")
+    lag = _validate_int(lag, "lag", min_value=0)
     if lag < 1:
         raise ValueError(f"lag must be >= 1 to guarantee causality, got {lag}")
-    expanding_weight = validate_float(
+    expanding_weight = _validate_float(
         expanding_weight, "expanding_weight", min_value=0.0, max_inclusive=1.0
     )
-    ema_alpha = validate_float(ema_alpha, "ema_alpha", min_exclusive=0.0, max_inclusive=1.0)
-    rolling_window = validate_int(rolling_window, "rolling_window", min_value=2)
-    min_periods = validate_int(min_periods, "min_periods", min_value=2)
+    ema_alpha = _validate_float(ema_alpha, "ema_alpha", min_exclusive=0.0, max_inclusive=1.0)
+    rolling_window = _validate_int(rolling_window, "rolling_window", min_value=2)
+    min_periods = _validate_int(min_periods, "min_periods", min_value=2)
 
     n_cols = ic_frame.shape[1]
-    min_weight = validate_float(min_weight, "min_weight", min_value=0.0, max_inclusive=1.0)
-    max_weight = validate_float(max_weight, "max_weight", min_exclusive=0.0, max_inclusive=1.0)
+    min_weight = _validate_float(min_weight, "min_weight", min_value=0.0, max_inclusive=1.0)
+    max_weight = _validate_float(max_weight, "max_weight", min_exclusive=0.0, max_inclusive=1.0)
     if min_weight > max_weight:
         raise ValueError("Invalid min_weight / max_weight bounds: min_weight > max_weight")
     if min_weight * n_cols > 1.0 + 1e-9:
@@ -72,7 +109,7 @@ def shrunk_ir_weights(
     if max_weight * n_cols < 1.0 - 1e-9:
         raise ValueError(f"max_weight ({max_weight}) * n_cols ({n_cols}) is below 1.0")
 
-    ic_sorted = validate_and_sort_time_series(ic_frame, "ic_frame")
+    ic_sorted = _validate_and_sort_time_series(ic_frame, "ic_frame")
     vals = ic_sorted.to_numpy(dtype=np.float64, copy=False)
     n_rows = vals.shape[0]
     w_out = np.empty((n_rows, n_cols), dtype=np.float64)
@@ -136,7 +173,7 @@ def cluster_capped_weights(
     """Project non-negative factor weights onto the simplex with hard cluster caps."""
     if not factor_weights:
         raise ValueError("factor_weights must be non-empty")
-    max_cluster_weight = validate_float(
+    max_cluster_weight = _validate_float(
         max_cluster_weight, "max_cluster_weight", min_exclusive=0.0, max_inclusive=1.0
     )
 
@@ -230,7 +267,7 @@ def compute_correlation_penalty(
 
     cols = [str(c) for c in corr_matrix.columns]
     if active_ids is not None:
-        keep = [str(c) for c in active_ids if str(c) in cols]
+        keep = list(dict.fromkeys(str(c) for c in active_ids if str(c) in cols))
         if not keep:
             return pd.Series(dtype=np.float64)
         sub = corr_matrix.loc[keep, keep]
