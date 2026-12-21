@@ -52,6 +52,7 @@ class V10GovernorConfig:
     regime_tilt_min: float = 0.70
     regime_tilt_max: float = 1.30
     use_regime_tilt: bool = True
+    enforce_pool_allowlist: bool = True  # Fix #19: forbid cross-pool specialist broadcast
     concave_power: float = 1.0  # < 1.0 applies concave rank compression to avoid crowded Q5 cliff (#7)
     max_total_exclusion_pct: float = 0.35  # Safety cap so Stage-1 gates never starve Stage-2
     continuous_avoid_gates: tuple[ContinuousAvoidGateRule, ...] = field(
@@ -107,6 +108,31 @@ DEFAULT_POOL_SPECIALIST_WEIGHTS: dict[PoolArchetype, dict[str, float]] = {
         "mf_up_down_asym_20d": 0.20,
     },
 }
+
+
+
+# Empirically certified pool-specialist allowlist (Batches 9-10, Fix #19).
+# Factors listed here are strictly blocked from pools where they failed admission.
+POOL_SPECIALIST_ALLOWLIST: dict[str, frozenset[str]] = {
+    "parkinson_to_cc_vol_ratio_20d": frozenset({"FullA_Liquid", "Dyn_LOW_VOL"}),
+    "cluster_neut_parkinson_ratio_20d": frozenset({"FullA_Liquid", "Dyn_LOW_VOL"}),
+    "parkinson_x_ov60_cneut": frozenset({"ZZ1000", "Dyn_HIGH_VOL", "FullA_Liquid"}),
+    "mf_lg_vs_sm_20d": frozenset({"ZZ1000"}),
+}
+
+
+def compute_defensive_core_score(
+    low_vol_20d: pd.Series,
+    div_yield: pd.Series,
+    ep_ttm: pd.Series,
+) -> pd.Series:
+    """Compute the static defensive-core composite score (Fix #17, Probe H)."""
+    idx = sorted(set(low_vol_20d.index) | set(div_yield.index) | set(ep_ttm.index))
+    u = pd.Index(idx)
+    s_lv = bounded_rank_percentile(low_vol_20d.reindex(u)).fillna(0.5)
+    s_dv = bounded_rank_percentile(div_yield.reindex(u)).fillna(0.5)
+    s_ep = bounded_rank_percentile(ep_ttm.reindex(u)).fillna(0.5)
+    return 0.45 * s_lv + 0.30 * s_dv + 0.25 * s_ep
 
 
 def bounded_rank_percentile(series: pd.Series, concave_power: float = 1.0) -> pd.Series:
@@ -254,7 +280,14 @@ class AlphaGovernorV10:
 
         Returns ``(final_scores, active_weights, exclusion_mask)``.
         """
-        available = {k: v for k, v in self.base_weights.items() if k in alpha_inputs}
+        available = {}
+        for k, v in self.base_weights.items():
+            if k not in alpha_inputs:
+                continue
+            if self.cfg.enforce_pool_allowlist and k in POOL_SPECIALIST_ALLOWLIST:
+                if self.cfg.pool_archetype not in POOL_SPECIALIST_ALLOWLIST[k]:
+                    continue
+            available[k] = v
         if not available:
             return pd.Series(dtype=np.float64), {}, pd.Series(dtype=bool)
 

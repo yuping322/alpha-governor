@@ -36,7 +36,7 @@ from alpha_governor.factors import FactorRegistry
 
 def test_version_and_no_random_kmeans_in_src() -> None:
     """Confirm version sync and that v7 random-seeded K-Means is absent from unified src/."""
-    assert alpha_governor.__version__ == "10.0.0"
+    assert alpha_governor.__version__ == "10.1.0"
     pyproject_text = (pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{alpha_governor.__version__}"' in pyproject_text
 

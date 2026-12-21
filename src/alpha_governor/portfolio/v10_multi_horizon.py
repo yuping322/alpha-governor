@@ -171,3 +171,37 @@ class DualHorizonStaggeredExecutor:
         if tot > 0:
             blended = {s: w / tot for s, w in blended.items()}
         return blended
+
+
+def build_static_hybrid_executor(
+    top_k: int,
+    mode: str = "balanced_50_50",
+    *,
+    industry_cap: float = 0.20,
+    max_single_weight: float = 0.07,
+) -> DualHorizonStaggeredExecutor:
+    """Construct a static 3-sleeve Offensive + Defensive-Core executor (Fixes #17 & #20).
+
+    Dynamic realized-vol timing was falsified 4/4 pools in Probe J (whipsaw & +50% TO),
+    so sleeve allocations are intentionally static structural anchors.
+    """
+    if mode == "offense_only":
+        sleeves = [
+            (V10SleeveConfig("med_20d", 20, 4, top_k, 12.0, industry_cap, max_single_weight), 0.55),
+            (V10SleeveConfig("slow_40d", 40, 2, top_k, 48.0, industry_cap, max_single_weight), 0.45),
+        ]
+    elif mode == "enhanced_70_30":
+        sleeves = [
+            (V10SleeveConfig("med_20d", 20, 4, top_k, 12.0, industry_cap, max_single_weight), 0.40),
+            (V10SleeveConfig("slow_40d", 40, 2, top_k, 48.0, industry_cap, max_single_weight), 0.30),
+            (V10SleeveConfig("def_40d", 40, 2, top_k, 60.0, industry_cap, max_single_weight), 0.30),
+        ]
+    elif mode == "balanced_50_50":
+        sleeves = [
+            (V10SleeveConfig("med_20d", 20, 4, top_k, 12.0, industry_cap, max_single_weight), 0.28),
+            (V10SleeveConfig("slow_40d", 40, 2, top_k, 48.0, industry_cap, max_single_weight), 0.22),
+            (V10SleeveConfig("def_40d", 40, 2, top_k, 60.0, industry_cap, max_single_weight), 0.50),
+        ]
+    else:
+        raise ValueError(f"Unsupported hybrid mode: {mode!r}. Use 'offense_only', 'enhanced_70_30', or 'balanced_50_50'.")
+    return DualHorizonStaggeredExecutor(sleeves)
