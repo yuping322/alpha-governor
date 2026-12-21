@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from .._numerics import is_constant_1d
 from .stock_cluster import DeterministicStockClusterer, StockClusterConfig
 
 
@@ -53,13 +54,16 @@ class WardClusterResidualizer:
         to cross-sectional demeaning so coverage is never silently dropped.
         """
         out = pd.Series(np.nan, index=raw_scores.index, dtype=np.float64)
-        valid = raw_scores.dropna()
+        numeric = pd.to_numeric(raw_scores, errors="coerce").astype(np.float64)
+        valid = numeric[np.isfinite(numeric)]
         if valid.empty:
             return out
 
         global_mean = float(valid.mean())
-        global_std = float(valid.std(ddof=1)) if len(valid) > 1 else 1.0
-        if not np.isfinite(global_std) or global_std <= 1e-12:
+        global_const = is_constant_1d(valid.to_numpy(dtype=np.float64))
+        global_std = 1.0 if global_const else float(valid.std(ddof=1))
+        if not np.isfinite(global_std) or global_std <= 0.0:
+            global_const = True
             global_std = 1.0
 
         groups: dict[int | str, list[str]] = {}
@@ -78,16 +82,23 @@ class WardClusterResidualizer:
             vals = valid.loc[members].astype(np.float64)
             mu = float(vals.mean())
             if self.cfg.standardize_within_cluster:
-                sd = float(vals.std(ddof=1))
-                sd = sd if (np.isfinite(sd) and sd > 1e-12) else global_std
-                out.loc[members] = (vals - mu) / sd
+                vals_arr = vals.to_numpy(dtype=np.float64)
+                if is_constant_1d(vals_arr):
+                    out.loc[members] = 0.0
+                else:
+                    sd = float(vals.std(ddof=1))
+                    sd = sd if (np.isfinite(sd) and sd > 0.0) else global_std
+                    out.loc[members] = (vals - mu) / sd
             else:
                 out.loc[members] = vals - mu
 
         if fallback:
             vals = valid.loc[fallback].astype(np.float64)
             if self.cfg.standardize_within_cluster:
-                out.loc[fallback] = (vals - global_mean) / global_std
+                if global_const:
+                    out.loc[fallback] = 0.0
+                else:
+                    out.loc[fallback] = (vals - global_mean) / global_std
             else:
                 out.loc[fallback] = vals - global_mean
 

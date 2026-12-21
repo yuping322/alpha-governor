@@ -16,6 +16,8 @@ import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
+from .._numerics import is_constant_1d
+
 UNCLUSTERED_LABEL = "C_UNCLUSTERED"
 META_LOW_VOL = "LOW_VOL_CLUSTER"
 META_HIGH_VOL = "HIGH_VOL_CLUSTER"
@@ -149,11 +151,16 @@ class DeterministicStockClusterer:
         min_obs = max(10, int(np.ceil(n_days * self.cfg.min_coverage_ratio)))
 
         sub = window_df[present_syms].astype(np.float64)
-        valid_counts = sub.notna().sum(axis=0)
-        stds = sub.std(axis=0, ddof=1).fillna(0.0)
+        finite_sub = sub.where(np.isfinite(sub))
+        valid_counts = finite_sub.notna().sum(axis=0)
 
         clustered_syms = sorted(
-            s for s in present_syms if (valid_counts[s] >= min_obs and stds[s] > 1e-10)
+            s
+            for s in present_syms
+            if (
+                valid_counts[s] >= min_obs
+                and not is_constant_1d(finite_sub[s].to_numpy(dtype=np.float64))
+            )
         )
         unclustered_syms = sorted(set(missing_syms) | (set(present_syms) - set(clustered_syms)))
 
@@ -260,15 +267,17 @@ class DeterministicStockClusterer:
 
 def _rank_zscore_series(s: pd.Series) -> pd.Series:
     """Convert a 1-D cross-sectional Series into zero-mean unit-std rank z-scores."""
-    valid = s.dropna()
-    n = len(valid)
-    if n < 2:
+    numeric = pd.to_numeric(s, errors="coerce").astype(np.float64)
+    valid = numeric[np.isfinite(numeric)]
+    if len(valid) < 2 or is_constant_1d(valid.to_numpy(dtype=np.float64)):
         return pd.Series(0.0, index=s.index, dtype=np.float64)
     ranks = valid.rank(method="average")
+    ranks_arr = ranks.to_numpy(dtype=np.float64)
+    if is_constant_1d(ranks_arr):
+        return pd.Series(0.0, index=s.index, dtype=np.float64)
     std = float(ranks.std(ddof=0))
-    if std <= 1e-12:
-        out = pd.Series(0.0, index=s.index, dtype=np.float64)
-        return out
+    if not np.isfinite(std) or std <= 0.0:
+        return pd.Series(0.0, index=s.index, dtype=np.float64)
     z = (ranks - float(ranks.mean())) / std
     return z.reindex(s.index).fillna(0.0).astype(np.float64)
 

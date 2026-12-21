@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable, Mapping
+from collections.abc import Iterable, Mapping
 
 import numpy as np
 import pandas as pd
+
+from .._numerics import is_constant_1d
 
 
 class ExecutionOverlay1d:
@@ -100,10 +102,13 @@ class ExecutionOverlay1d:
             return adjusted, vetoed
 
         # Scale SF01 adjustment to base_alpha dispersion so held vs new stay comparable.
-        base_valid = adjusted.dropna()
-        base_std = float(base_valid.std(ddof=0)) if len(base_valid) > 1 else 1.0
-        if not math.isfinite(base_std) or base_std <= 1e-12:
+        base_valid = adjusted[np.isfinite(adjusted)]
+        if len(base_valid) <= 1 or is_constant_1d(base_valid.to_numpy(dtype=np.float64)):
             base_std = 1.0
+        else:
+            base_std = float(base_valid.std(ddof=0))
+            if not math.isfinite(base_std) or base_std <= 0.0:
+                base_std = 1.0
 
         # Centered percentile rank in [-1, +1] acts as a bounded, outlier-safe tie-breaker.
         sf01_centered = (valid_sf01.rank(pct=True, method="average") - 0.5) * 2.0
