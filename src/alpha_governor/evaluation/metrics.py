@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from factor_evaluation._groups import spearman_1d
+from scipy.stats import rankdata
 
 _MIN_CROSS_SECTION_OBS = 3
 _RESIDUAL_TOL = 1e-10
@@ -23,10 +23,22 @@ def _resolve_date_level(index: pd.Index) -> str | int:
 
 
 def _spearman_corr_1d(x: np.ndarray, y: np.ndarray) -> float:
-    """Delegate 1D Spearman rank correlation to ``factor_evaluation._groups.spearman_1d``."""
-    if x.size < _MIN_CROSS_SECTION_OBS or y.size != x.size:
+    """Compute 1D Spearman rank correlation with average ties and NaN filtering."""
+    arr_x = np.asarray(x, dtype=np.float64)
+    arr_y = np.asarray(y, dtype=np.float64)
+    if arr_x.size != arr_y.size:
         return float("nan")
-    return float(spearman_1d(x, y))
+    mask = np.isfinite(arr_x) & np.isfinite(arr_y)
+    if int(mask.sum()) < _MIN_CROSS_SECTION_OBS:
+        return float("nan")
+    rx = rankdata(arr_x[mask], method="average")
+    ry = rankdata(arr_y[mask], method="average")
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = float(np.sqrt(np.dot(rx, rx) * np.dot(ry, ry)))
+    if denom <= 1e-15:
+        return float("nan")
+    return float(np.clip(np.dot(rx, ry) / denom, -1.0, 1.0))
 
 
 def compute_daily_rank_ic(

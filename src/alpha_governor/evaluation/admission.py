@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .metrics import _resolve_date_level, compute_daily_rank_ic
+from .metrics import _resolve_date_level, _spearman_corr_1d, compute_daily_rank_ic
 
 
 @dataclass(frozen=True)
@@ -68,14 +68,13 @@ from factor_evaluation import (
     factor_correlation_matrix,
     signal_quality,
 )
-from factor_evaluation._groups import spearman_1d
 
 
 def _safe_spearman_corr(a: pd.Series, b: pd.Series) -> float:
-    """Delegate Spearman correlation to ``factor_evaluation._groups.spearman_1d``."""
+    """Compute 1D Spearman rank correlation with minimum observation guard."""
     if len(a) < 5 or len(b) != len(a):
         return float("nan")
-    val = spearman_1d(a.to_numpy(dtype=np.float64), b.to_numpy(dtype=np.float64))
+    val = _spearman_corr_1d(a.to_numpy(dtype=np.float64), b.to_numpy(dtype=np.float64))
     return float(val) if np.isfinite(val) else float("nan")
 
 

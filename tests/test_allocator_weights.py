@@ -80,3 +80,18 @@ def test_correlation_penalty_and_crowding_discount() -> None:
     assert math.isclose(float(disc.sum()), float(w.sum()), rel_tol=1e-9)
     assert disc["a"] < w["a"]
     assert disc["c"] > w["c"]
+
+
+def test_no_private_factor_evaluation_imports() -> None:
+    """Ensure alpha_governor only uses public factor_evaluation APIs (no _* private modules)."""
+    from pathlib import Path
+    import re
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "alpha_governor"
+    offenders: list[str] = []
+    pattern = re.compile(r"\b(?:from|import)\s+factor_evaluation\._")
+    for py_file in sorted(src_root.rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        if pattern.search(text):
+            offenders.append(str(py_file.relative_to(src_root)))
+    assert offenders == [], f"Private factor_evaluation imports found in: {offenders}"

@@ -12,15 +12,95 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from factor_evaluation._validate import (
-    validate_and_sort_time_series,
-    validate_float,
-    validate_int,
-    validate_unique_axes,
-)
+
+
+def _validate_real_numeric_dtype(dtype: Any, name: str) -> None:
+    if pd.api.types.is_bool_dtype(dtype) or not pd.api.types.is_numeric_dtype(dtype):
+        raise TypeError(f"Parameter '{name}' must have a real numeric dtype, got {dtype}.")
+    if pd.api.types.is_complex_dtype(dtype):
+        raise TypeError(f"Parameter '{name}' must have a real numeric dtype, got {dtype}.")
+
+
+def validate_and_sort_time_series(
+    obj: pd.Series | pd.DataFrame,
+    name: str,
+) -> pd.Series | pd.DataFrame:
+    """Validate unique index/columns, real numeric dtypes, tz-naive/non-NaT dates, and sort chronologically."""
+    if not isinstance(obj, (pd.Series, pd.DataFrame)):
+        raise TypeError(
+            f"Parameter '{name}' must be a pandas Series or DataFrame, got {type(obj).__name__}."
+        )
+    idx = obj.index
+    if not idx.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if isinstance(obj, pd.DataFrame):
+        if not obj.columns.is_unique:
+            raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
+        for col, dtype in zip(obj.columns, obj.dtypes, strict=True):
+            _validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
+    else:
+        _validate_real_numeric_dtype(obj.dtype, name)
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.tz is not None:
+            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
+        if idx.isna().any():
+            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+    if len(idx) > 1 and not idx.is_monotonic_increasing:
+        return obj.sort_index()
+    return obj
+
+
+def validate_float(
+    value: Any,
+    name: str,
+    *,
+    min_value: float | None = None,
+    min_exclusive: float | None = None,
+    max_inclusive: float | None = None,
+    max_exclusive: float | None = None,
+) -> float:
+    """Validate a finite real parameter (rejecting booleans, NaN, inf, and complex numbers)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"Parameter '{name}' must be a real number, got {type(value).__name__}.")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"Parameter '{name}' must be finite, got {result}.")
+    if min_value is not None and result < min_value:
+        raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
+    if min_exclusive is not None and result <= min_exclusive:
+        raise ValueError(f"Parameter '{name}' must be > {min_exclusive}, got {result}.")
+    if max_inclusive is not None and result > max_inclusive:
+        raise ValueError(f"Parameter '{name}' must be <= {max_inclusive}, got {result}.")
+    if max_exclusive is not None and result >= max_exclusive:
+        raise ValueError(f"Parameter '{name}' must be < {max_exclusive}, got {result}.")
+    return result
+
+
+def validate_int(value: Any, name: str, *, min_value: int) -> int:
+    """Validate an integer parameter (rejecting booleans) with a lower bound."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"Parameter '{name}' must be an integer, got {type(value).__name__}.")
+    result = int(value)
+    if result < min_value:
+        raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
+    return result
+
+
+def validate_unique_axes(frame: Any, name: str) -> None:
+    """Validate that a DataFrame has unique index and column labels."""
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError(f"Parameter '{name}' must be a pandas DataFrame, got {type(frame).__name__}.")
+    if not frame.index.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if not frame.columns.is_unique:
+        raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
 
 
 @dataclass(frozen=True, slots=True)
