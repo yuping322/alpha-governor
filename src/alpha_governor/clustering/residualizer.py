@@ -1,0 +1,132 @@
+"""Upstream Ward-Cluster Cross-Sectional Residualizer (Alpha-Governor v10 Fix #4 & #8).
+
+Elevates deterministic Ward stock-space clustering from a downstream risk-cap only
+into a first-class upstream factor preprocessing operator. Uses single-stage Ward
+cluster demeaning (avoiding dual industry+cluster over-neutralization, Fix #8).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from .stock_cluster import DeterministicStockClusterer, StockClusterConfig
+
+
+@dataclass(frozen=True)
+class WardResidualizerConfig:
+    """Configuration for upstream Ward-cluster cross-sectional residualization."""
+
+    lookback_days: int = 120
+    min_coverage_ratio: float = 0.75
+    n_clusters: int = 8
+    shrinkage_lambda: float = 0.20
+    min_group_size: int = 5
+    standardize_within_cluster: bool = False
+
+
+class WardClusterResidualizer:
+    """Deterministic, strict-PIT cross-sectional residualizer over Ward return clusters."""
+
+    def __init__(self, config: WardResidualizerConfig | None = None) -> None:
+        self.cfg = config or WardResidualizerConfig()
+        self.clusterer = DeterministicStockClusterer(
+            StockClusterConfig(
+                lookback_days=self.cfg.lookback_days,
+                min_coverage_ratio=self.cfg.min_coverage_ratio,
+                n_clusters=self.cfg.n_clusters,
+                shrinkage_lambda=self.cfg.shrinkage_lambda,
+                linkage_method="ward",
+            )
+        )
+
+    def residualize_cross_section(
+        self,
+        raw_scores: pd.Series,
+        cluster_map: dict[str, int | str],
+    ) -> pd.Series:
+        """Demean (and optionally scale) a single date's cross-section within Ward clusters.
+
+        Stocks in clusters smaller than ``min_group_size`` or unclustered fall back
+        to cross-sectional demeaning so coverage is never silently dropped.
+        """
+        out = pd.Series(np.nan, index=raw_scores.index, dtype=np.float64)
+        valid = raw_scores.dropna()
+        if valid.empty:
+            return out
+
+        global_mean = float(valid.mean())
+        global_std = float(valid.std(ddof=1)) if len(valid) > 1 else 1.0
+        if not np.isfinite(global_std) or global_std <= 1e-12:
+            global_std = 1.0
+
+        groups: dict[int | str, list[str]] = {}
+        fallback: list[str] = []
+        for sym in valid.index:
+            cid = cluster_map.get(str(sym))
+            if cid is None:
+                fallback.append(str(sym))
+            else:
+                groups.setdefault(cid, []).append(str(sym))
+
+        for cid, members in groups.items():
+            if len(members) < self.cfg.min_group_size:
+                fallback.extend(members)
+                continue
+            vals = valid.loc[members].astype(np.float64)
+            mu = float(vals.mean())
+            if self.cfg.standardize_within_cluster:
+                sd = float(vals.std(ddof=1))
+                sd = sd if (np.isfinite(sd) and sd > 1e-12) else global_std
+                out.loc[members] = (vals - mu) / sd
+            else:
+                out.loc[members] = vals - mu
+
+        if fallback:
+            vals = valid.loc[fallback].astype(np.float64)
+            if self.cfg.standardize_within_cluster:
+                out.loc[fallback] = (vals - global_mean) / global_std
+            else:
+                out.loc[fallback] = vals - global_mean
+
+        return out
+
+    def fit_transform_panel(
+        self,
+        factor_panel: pd.DataFrame,
+        returns_panel: pd.DataFrame,
+        eligible_mask: pd.DataFrame | None = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Strictly PIT-safe panel residualization on each row date of ``factor_panel``.
+
+        Returns ``(residualized_panel, cluster_labels_panel)``.
+        """
+        resid = pd.DataFrame(np.nan, index=factor_panel.index, columns=factor_panel.columns, dtype=np.float64)
+        labels = pd.DataFrame(index=factor_panel.index, columns=factor_panel.columns, dtype=object)
+
+        for dt in factor_panel.index:
+            row = factor_panel.loc[dt]
+            if eligible_mask is not None and dt in eligible_mask.index:
+                elig = [
+                    str(s)
+                    for s, ok in zip(factor_panel.columns, eligible_mask.loc[dt].to_numpy())
+                    if ok and s in returns_panel.columns
+                ]
+            else:
+                elig = [str(s) for s in row.dropna().index if s in returns_panel.columns]
+
+            if len(elig) < max(20, self.cfg.n_clusters * self.cfg.min_group_size):
+                # Deterministic cross-sectional demean fallback when universe is too small
+                valid = row.dropna()
+                if not valid.empty:
+                    resid.loc[dt, valid.index] = valid - float(valid.mean())
+                continue
+
+            snap = self.clusterer.fit_asof(returns_panel, dt, eligible_symbols=elig)
+            cmap = snap.cluster_map
+            labels.loc[dt] = [cmap.get(str(s)) for s in factor_panel.columns]
+            resid.loc[dt] = self.residualize_cross_section(row, cmap)
+
+        return resid, labels
