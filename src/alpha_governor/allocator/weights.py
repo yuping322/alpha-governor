@@ -310,7 +310,7 @@ def compute_correlation_penalty(
 
     cols = [str(c) for c in corr_matrix.columns]
     if active_ids is not None:
-        keep = [str(c) for c in active_ids if str(c) in cols]
+        keep = list(dict.fromkeys(str(c) for c in active_ids if str(c) in cols))
         if not keep:
             return pd.Series(dtype=np.float64)
         sub = corr_matrix.loc[keep, keep]
