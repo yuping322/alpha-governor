@@ -63,12 +63,20 @@ class AdmissionResult:
         }
 
 
+from factor_evaluation import (
+    circular_shift_placebo,
+    factor_correlation_matrix,
+    signal_quality,
+)
+from factor_evaluation._groups import spearman_1d
+
+
 def _safe_spearman_corr(a: pd.Series, b: pd.Series) -> float:
-    """Compute Spearman correlation without emitting RuntimeWarning on constant inputs."""
-    if len(a) < 5 or a.nunique(dropna=True) < 2 or b.nunique(dropna=True) < 2:
+    """Delegate Spearman correlation to ``factor_evaluation._groups.spearman_1d``."""
+    if len(a) < 5 or len(b) != len(a):
         return float("nan")
-    r = a.rank(method="average").corr(b.rank(method="average"))
-    return float(r) if np.isfinite(r) else float("nan")
+    val = spearman_1d(a.to_numpy(dtype=np.float64), b.to_numpy(dtype=np.float64))
+    return float(val) if np.isfinite(val) else float("nan")
 
 
 def _resolve_asset_level(index: pd.MultiIndex, date_level: int | str) -> int:
@@ -79,37 +87,31 @@ def _resolve_asset_level(index: pd.MultiIndex, date_level: int | str) -> int:
 
 
 def estimate_signal_half_life(factor_series: pd.Series, max_lag: int = 20) -> float:
-    """Estimate cross-sectional rank autocorrelation half-life in trading days.
-
-    Computes average lag-1 cross-sectional Spearman autocorrelation across consecutive
-    dates and maps ``rho_1`` via ``-ln(2) / ln(rho_1)`` (capped at ``[0.0, max_lag * 5]``).
-    """
+    """Estimate cross-sectional rank autocorrelation half-life via ``factor_evaluation.signal_quality``."""
     if factor_series.empty:
         return 0.0
 
     date_level = _resolve_date_level(factor_series.index)
     asset_level = _resolve_asset_level(factor_series.index, date_level)
-    dates = sorted(factor_series.index.get_level_values(date_level).unique())
-    if len(dates) < 3:
-        return 0.0
-
     wide = factor_series.unstack(level=asset_level).sort_index()
-    rhos: list[float] = []
-    for i in range(1, len(wide)):
-        both = pd.concat([wide.iloc[i - 1], wide.iloc[i]], axis=1).dropna()
-        r = _safe_spearman_corr(both.iloc[:, 0], both.iloc[:, 1])
-        if np.isfinite(r):
-            rhos.append(r)
-
-    if not rhos:
+    if len(wide) < 3 or wide.shape[1] == 0:
         return 0.0
-    rho1 = float(np.mean(rhos))
+
+    # Ensure daily tz-naive unique columns for signal_quality
+    wide_clean = wide.copy()
+    wide_clean.index = pd.date_range("2000-01-01", periods=len(wide), freq="D")
+    wide_clean.columns = [str(c) for c in wide.columns]
+    elig = pd.DataFrame(True, index=wide_clean.index, columns=wide_clean.columns)
+    sq = signal_quality(wide_clean, eligible=elig)
+    rhos = sq["autocorr"].dropna()
+    if rhos.empty:
+        return 0.0
+    rho1 = float(rhos.mean())
     if rho1 <= 0.0:
         return 0.0
     if rho1 >= 0.999:
         return float(max_lag * 5.0)
-    hl = -np.log(2.0) / np.log(rho1)
-    return float(np.clip(hl, 0.0, max_lag * 5.0))
+    return float(np.clip(-np.log(2.0) / np.log(rho1), 0.0, max_lag * 5.0))
 
 
 def _daily_long_short_spread(
@@ -152,75 +154,32 @@ def _deterministic_circular_shift_placebo(
     obs_abs_ic: float,
     n_shifts: int = 25,
 ) -> float:
-    """Zero-random-seed circular date-shift placebo test on cross-sectional Rank IC.
-
-    Circularly shifts the date alignment of ``forward_returns`` relative to
-    ``candidate_series`` across ``n_shifts`` distinct non-zero offsets (excluding
-    immediate adjacent lags) while preserving both cross-sectional rank structure
-    and temporal autocorrelation.
-    """
+    """Delegate zero-RNG circular date-shift placebo to ``factor_evaluation.circular_shift_placebo``."""
     if obs_abs_ic <= 1e-12 or candidate_series.empty or forward_returns.empty:
         return 1.0
 
     date_level = _resolve_date_level(candidate_series.index)
     asset_level = _resolve_asset_level(candidate_series.index, date_level)
-
     c_wide = candidate_series.unstack(level=asset_level).sort_index()
     r_wide = forward_returns.unstack(level=asset_level).sort_index()
-    common_dates = c_wide.index.intersection(r_wide.index)
+    common_dates = c_wide.index.intersection(r_wide.index).sort_values()
     common_assets = c_wide.columns.intersection(r_wide.columns)
     n_dates = len(common_dates)
     if n_dates < 12 or len(common_assets) < 5:
         return 1.0
 
-    # Pre-rank each row once (strictly cross-sectional) for fast exact Spearman shifts.
-    c_rank = c_wide.loc[common_dates, common_assets].rank(axis=1, method="average").to_numpy(dtype=np.float64)
-    r_rank = r_wide.loc[common_dates, common_assets].rank(axis=1, method="average").to_numpy(dtype=np.float64)
-
-    # Center and normalize valid entries row-wise so dot product equals Pearson of ranks.
-    def _normalize_rows(mat: np.ndarray) -> np.ndarray:
-        out = np.full_like(mat, np.nan)
-        for i in range(mat.shape[0]):
-            row = mat[i]
-            m = np.isfinite(row)
-            if m.sum() < 5:
-                continue
-            vals = row[m]
-            sd = float(np.std(vals))
-            if sd <= 1e-12:
-                continue
-            out[i, m] = (vals - float(np.mean(vals))) / (sd * np.sqrt(float(m.sum())))
-        return out
-
-    c_norm = _normalize_rows(c_rank)
-    r_norm = _normalize_rows(r_rank)
-
-    # Choose distinct non-zero circular offsets avoiding tiny adjacent lags [0..min_gap]
     min_gap = max(2, min(5, n_dates // 8))
-    candidates = list(range(min_gap, n_dates - min_gap + 1))
-    if not candidates:
+    res = circular_shift_placebo(
+        c_wide.reindex(index=common_dates, columns=common_assets),
+        r_wide.reindex(index=common_dates, columns=common_assets),
+        n_shifts=n_shifts,
+        min_shift=min_gap,
+        min_cross_section=5,
+        method="rank",
+    )
+    if not np.isfinite(res.p_value):
         return 1.0
-    if len(candidates) > n_shifts:
-        idx = np.linspace(0, len(candidates) - 1, n_shifts, dtype=int)
-        shifts = sorted({candidates[i] for i in idx})
-    else:
-        shifts = candidates
-
-    exceed = 0
-    for shift in shifts:
-        r_shifted = np.roll(r_norm, shift=shift, axis=0)
-        both_valid = np.isfinite(c_norm) & np.isfinite(r_shifted)
-        row_counts = both_valid.sum(axis=1)
-        valid_rows = row_counts >= 5
-        if not np.any(valid_rows):
-            continue
-        prod = np.where(both_valid, c_norm * r_shifted, 0.0)
-        daily_ic = prod[valid_rows].sum(axis=1)
-        null_abs_ic = abs(float(np.mean(daily_ic)))
-        if null_abs_ic >= obs_abs_ic:
-            exceed += 1
-
-    return float((exceed + 1) / (len(shifts) + 1))
+    return float(res.p_value)
 
 
 def evaluate_factor_admission(
@@ -255,23 +214,28 @@ def evaluate_factor_admission(
         h2_ic = 0.0
         h1_h2_ok = False
 
-    # Maximum absolute correlation vs existing active factor library
+    # Maximum absolute correlation vs existing active factor library via factor_evaluation
     max_corr = 0.0
     if active_panel is not None and not active_panel.empty:
         date_level = _resolve_date_level(candidate_series.index)
+        asset_level = _resolve_asset_level(candidate_series.index, date_level)
+        c_wide = candidate_series.unstack(level=asset_level).sort_index()
         for col in active_panel.columns:
             if str(col) == fid:
                 continue
-            pair = pd.DataFrame({"c": candidate_series, "a": active_panel[col]}).dropna()
-            if pair.empty:
+            a_wide = active_panel[col].unstack(level=asset_level).sort_index()
+            cd = c_wide.index.intersection(a_wide.index)
+            ca = c_wide.columns.intersection(a_wide.columns)
+            if len(cd) == 0 or len(ca) < 5:
                 continue
-            corrs: list[float] = []
-            for _, grp in pair.groupby(level=date_level, sort=True):
-                r = _safe_spearman_corr(grp["c"], grp["a"])
-                if np.isfinite(r):
-                    corrs.append(abs(r))
-            if corrs:
-                max_corr = max(max_corr, float(np.mean(corrs)))
+            res_c = factor_correlation_matrix(
+                {"__cand__": c_wide.reindex(index=cd, columns=ca), "__act__": a_wide.reindex(index=cd, columns=ca)},
+                method="spearman",
+                min_cross_section=5,
+            )
+            r_val = float(res_c.correlation_matrix.loc["__cand__", "__act__"])
+            if np.isfinite(r_val):
+                max_corr = max(max_corr, abs(r_val))
 
     # Incremental Sharpe test
     cand_aligned = sign_dir * candidate_series

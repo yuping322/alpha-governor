@@ -20,6 +20,12 @@ Alpha-Governor v8.1 统一收口了 `v1.0-mvp` 的模块化骨架与 `v4–v8` �
    - `ExecutionOverlay1d` 已重新接在慢速缓冲优化器前端：短周期量价因子**只否决/微调新买候选，绝不触发老持仓卖出**。
    - 慢轨保留 `hold_buffer=80`、`industry_cap=0.20`、`max_monthly_turnover=0.25`、`sqrt_cap` 加权及涨跌停/流动性保护。
 
+## 与 `factor-evaluation` 的职责边界
+
+- `alpha-governor` 现直接依赖 `factor-evaluation>=1.0.0`，将无状态截面统计、相关性矩阵、零膨胀检测与双零 RNG 移位安慰剂统一委托给 `factor-evaluation`。
+- 组合权重分配逻辑（`shrunk_ir_weights`、`cluster_capped_weights`、`compute_correlation_penalty`、`apply_crowding_discount`）集中收口在 `alpha_governor.allocator.weights`。
+- `evaluation/lifecycle.py` 中的 `LifecycleManager` 保留为 5 态实盘运维状态机（滞回驻留 + 数据健康紧急隔离），与 `factor_evaluation.evaluate_factor_lifecycle`（无状态历史诊断）分工明确。
+
 ## 快速运行测试
 
 ```bash
