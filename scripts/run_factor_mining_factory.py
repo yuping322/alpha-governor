@@ -27,6 +27,7 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
+from alpha_governor.evaluation.v10_admission import V10AdmissionConfig, evaluate_v10_admission
 from alpha_governor.mining import (
     FactorMiningFactory,
     MarketDataBundle,
@@ -36,6 +37,7 @@ from alpha_governor.mining import (
     compute_candidate_factors,
     compute_v91_core_factors,
 )
+from alpha_governor.reporting.manifest_bridge import export_v10_factor_manifest
 
 
 def _find_parquets(data_dir: str, nested_subdir: str, flat_pattern: str) -> list[str]:
@@ -416,6 +418,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--horizon", type=int, default=20, help="Non-overlapping rebalance horizon in trading days")
     parser.add_argument("--min-adv-m", type=float, default=30.0, help="Minimum 20d ADV liquidity floor in million RMB")
     parser.add_argument("--out-dir", type=str, default="reports/mining_v92", help="Output directory for CSV/JSON/MD reports")
+    parser.add_argument("--export-manifest", type=str, default=None, help="Optional output path for factor_manifest/1.0 JSON")
+    parser.add_argument("--manifest-pool", type=str, default=None, help="Optional pool_id filter when exporting factor_manifest/1.0")
+    parser.add_argument("--run-v10-admission", action="store_true", help="Run full v10 16-point admission probes before manifest export")
+    parser.add_argument("--generated-at", type=str, default=None, help="Optional deterministic ISO-8601 UTC timestamp for manifest")
+    parser.add_argument("--factor-compute-commit", type=str, default="", help="Optional factor-compute commit SHA for manifest provenance")
+    parser.add_argument("--factor-evaluation-commit", type=str, default="", help="Optional factor-evaluation commit SHA for manifest provenance")
     args = parser.parse_args(argv)
 
     if args.demo or not args.data_dir:
@@ -463,10 +471,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     paths = report.save_artifacts(args.out_dir)
 
+    manifest_payload = None
+    if args.export_manifest:
+        if args.run_v10_admission:
+            dates = bundle.close.index
+            warmup = min(60, max(0, len(dates) // 5))
+            reb_dates = dates[warmup :: args.horizon]
+            fwd_daily = bundle.close.pct_change(args.horizon, fill_method=None).shift(-args.horizon)
+            fwd_delay1_daily = bundle.close.shift(-1).pct_change(args.horizon, fill_method=None).shift(-args.horizon)
+            fwd_reb = fwd_daily.reindex(reb_dates)
+            fwd_delay1_reb = fwd_delay1_daily.reindex(reb_dates)
+            adv20_reb = bundle.adv20_rmb.reindex(reb_dates) if bundle.adv20_rmb is not None else None
+            size_reb = np.log(bundle.total_mv.clip(lower=1.0)).reindex(reb_dates) if bundle.total_mv is not None else None
+            core_reb = {cid: cdf.reindex(reb_dates) for cid, cdf in core_factors.items()}
+            v10_cfg = V10AdmissionConfig(horizon_days=args.horizon)
+
+            target_scores = [
+                s for s in report.scores
+                if (args.manifest_pool is None or s.pool_id == args.manifest_pool) and s.passed_individual
+            ]
+            if not target_scores:
+                target_scores = [
+                    s for s in report.scores
+                    if args.manifest_pool is None or s.pool_id == args.manifest_pool
+                ]
+            verdicts = [
+                evaluate_v10_admission(
+                    factor_id=s.factor_id,
+                    pool_id=s.pool_id,
+                    factor_reb=candidates[s.factor_id].reindex(reb_dates),
+                    fwd_ret_reb=fwd_reb,
+                    pool_mask=pools[s.pool_id].mask.reindex(reb_dates).fillna(False),
+                    factor_daily=candidates[s.factor_id],
+                    fwd_ret_daily=fwd_daily,
+                    adv20_reb=adv20_reb,
+                    ind_map=bundle.industry_map,
+                    core_panels_reb=core_reb,
+                    size_panel_reb=size_reb,
+                    fwd_ret_delay1_reb=fwd_delay1_reb,
+                    config=v10_cfg,
+                )
+                for s in target_scores
+                if s.factor_id in candidates and s.pool_id in pools
+            ]
+            manifest_payload = export_v10_factor_manifest(
+                verdicts,
+                output_path=args.export_manifest,
+                pool_id=args.manifest_pool,
+                factor_compute_commit=args.factor_compute_commit,
+                factor_evaluation_commit=args.factor_evaluation_commit,
+                generated_at=args.generated_at,
+                default_horizon=args.horizon,
+            )
+        else:
+            manifest_payload = export_v10_factor_manifest(
+                report,
+                output_path=args.export_manifest,
+                pool_id=args.manifest_pool,
+                factor_compute_commit=args.factor_compute_commit,
+                factor_evaluation_commit=args.factor_evaluation_commit,
+                generated_at=args.generated_at,
+                default_horizon=args.horizon,
+            )
+        paths["factor_manifest"] = args.export_manifest
+
     print(report.to_markdown(top_n=20))
     print("Saved artifacts:")
     for k, v in paths.items():
         print(f"  - {k}: {v}")
+    if manifest_payload is not None:
+        print(
+            f"Exported factor_manifest/1.0 ({len(manifest_payload['factors'])} admitted factors) -> {args.export_manifest}"
+        )
     return 0
 
 

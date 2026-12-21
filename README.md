@@ -26,6 +26,33 @@ Alpha-Governor v8.1 统一收口了 `v1.0-mvp` 的模块化骨架与 `v4–v8` �
 - 组合权重分配逻辑（`shrunk_ir_weights`、`cluster_capped_weights`、`compute_correlation_penalty`、`apply_crowding_discount`）集中收口在 `alpha_governor.allocator.weights`。
 - `evaluation/lifecycle.py` 中的 `LifecycleManager` 保留为 5 态实盘运维状态机（滞回驻留 + 数据健康紧急隔离），与 `factor_evaluation.evaluate_factor_lifecycle`（无状态历史诊断）分工明确。
 
+## 四层量化架构桥接（`factor_manifest/1.0` -> `strategy-evaluation` -> SAA）
+
+`alpha_governor.reporting.manifest_bridge` 提供 `verdicts_to_batch_admission`、`mining_report_to_batch_admission` 与 `export_v10_factor_manifest`，将 v10 准入裁决或挖掘报告统一委托给 `factor_evaluation.export_admitted_factors_manifest` 导出为标准 `factor_manifest/1.0`（`LONG_ALPHA` / `DUAL_TRACK` / `RIGHT_TAIL_PIT_ALPHA` -> `MAIN_POOL`；`AVOIDANCE_GATE` / `BINARY_EVENT_GATE` -> `GATE_ONLY`；粗筛 `MiningReport` 强制 fail-closed 输出 `gate6_pass=False`）。
+
+端到端 4 步串联命令：
+
+```bash
+# 1. SAA 导出实盘参考基准包（目录形式：bundle_meta.json + live_engine_returns.parquet + pit_factors_5f.parquet）
+python -c "from short_alpha_admission.reporting.reference_bundle_export import export_live_reference_bundle; ..."
+
+# 2. Alpha-Governor 挖掘/v10 准入并导出标准 factor_manifest/1.0
+python scripts/run_factor_mining_factory.py --demo --run-v10-admission --export-manifest artifacts/admitted_factors_manifest.json
+
+# 3. strategy-evaluation 执行 Gate 1-5 准入并签发 <strategy_id>_passport.json
+strategy-eval check \
+  --card strategy_card.yaml \
+  --entrypoint my_pkg.strategy:build_weights \
+  --qdata-root /path/to/Shared_Quant_Market_Data_FullA \
+  --factor-manifest artifacts/admitted_factors_manifest.json \
+  --bundle-dir artifacts/live_reference_bundle \
+  --output-dir artifacts/strategy_eval
+
+# 4. strategy-evaluation 校验权重哈希 + SAA 执行实盘准入护照核验
+strategy-eval verify-passport --passport artifacts/strategy_eval/<strategy_id>_passport.json --kind strategy
+saa admission --profile <profile_id> --passport artifacts/strategy_eval/<strategy_id>_passport.json --verify-passport-only
+```
+
 ## 快速运行测试
 
 ```bash
