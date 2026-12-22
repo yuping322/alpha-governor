@@ -1,12 +1,9 @@
-"""Multi-horizon factor evaluation, redundancy clustering, crowding, admission, and lifecycle."""
+"""Live governance diagnostics: redundancy clustering, crowding, rolling metrics, and lifecycle.
 
-from .admission import (
-    AdmissionConfig,
-    AdmissionResult,
-    estimate_signal_half_life,
-    evaluate_factor_admission,
-    run_admission_batch,
-)
+Offline factor admission and 6-Gate evaluation are delegated exclusively to ``factor-evaluation``
+(see ``alpha_governor.mining.fe_pipeline``).
+"""
+
 from .clustering import (
     compute_correlation_penalty,
     compute_cross_sectional_corr,
@@ -32,8 +29,6 @@ from .metrics import (
 )
 
 __all__ = [
-    "AdmissionConfig",
-    "AdmissionResult",
     "CrowdingConfig",
     "FactorState",
     "LifecycleConfig",
@@ -46,10 +41,7 @@ __all__ = [
     "compute_daily_rank_ic",
     "compute_marginal_ic",
     "compute_top_overlap",
-    "estimate_signal_half_life",
-    "evaluate_factor_admission",
     "evaluate_factor_window",
     "find_redundant_pairs",
     "gram_schmidt_orthogonalize",
-    "run_admission_batch",
 ]

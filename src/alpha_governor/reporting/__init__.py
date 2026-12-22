@@ -1,19 +1,10 @@
-"""Audit report and four-layer manifest bridge exports for Alpha Governor."""
+"""Audit report and portfolio beta diagnostics for Alpha Governor backtests."""
 
 from .audit_report import generate_audit_report
-from .manifest_bridge import (
-    TRACK_TO_ROUTE,
-    export_v10_factor_manifest,
-    map_v10_track_to_route,
-    mining_report_to_batch_admission,
-    verdicts_to_batch_admission,
-)
+from .portfolio_audit import PortfolioBetaAudit, audit_portfolio_beta_exposure
 
 __all__ = [
-    "TRACK_TO_ROUTE",
-    "export_v10_factor_manifest",
+    "PortfolioBetaAudit",
+    "audit_portfolio_beta_exposure",
     "generate_audit_report",
-    "map_v10_track_to_route",
-    "mining_report_to_batch_admission",
-    "verdicts_to_batch_admission",
 ]

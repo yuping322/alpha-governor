@@ -12,11 +12,7 @@ from alpha_governor.allocator.v10_governor import (
     V10GovernorConfig,
     compute_defensive_core_score,
 )
-from alpha_governor.evaluation.v10_admission import (
-    V10AdmissionConfig,
-    audit_portfolio_beta_exposure,
-    evaluate_v10_admission,
-)
+from alpha_governor.reporting import audit_portfolio_beta_exposure
 from alpha_governor.portfolio.v10_multi_horizon import build_static_hybrid_executor
 
 
@@ -47,41 +43,6 @@ def test_fix17_defensive_core_score_bounded() -> None:
     assert float(score.min()) >= 0.0
     assert float(score.max()) <= 1.0
     assert score.iloc[-1] > score.iloc[0]
-
-
-def test_fix18_right_tail_pit_admission_track() -> None:
-    # Construct slow low-turnover factor where Q2-Q4 are flat (low linear ICIR)
-    # but Q5 delivers strong persistent right-tail alpha.
-    dates = pd.date_range("2025-01-01", periods=16, freq="20B")
-    syms = [f"A{i:03d}" for i in range(60)]
-    pool_mask = pd.DataFrame(True, index=dates, columns=syms)
-    f_vals = np.zeros((len(dates), len(syms)), dtype=np.float64)
-    r_vals = np.zeros((len(dates), len(syms)), dtype=np.float64)
-    rng = np.random.default_rng(123)
-    for t in range(len(dates)):
-        f_vals[t] = np.arange(len(syms), dtype=np.float64)
-        # Flat Q1-Q4 with slight noise, strong Q5 right-tail boost
-        r_vals[t] = rng.normal(0.0, 0.015, size=len(syms))
-        r_vals[t, -12:] += 0.025  # +2.5% per 20d -> > +30% ann
-    factor_reb = pd.DataFrame(f_vals, index=dates, columns=syms)
-    fwd_ret_reb = pd.DataFrame(r_vals, index=dates, columns=syms)
-    cfg = V10AdmissionConfig(
-        min_icir=1.50,  # Force linear ICIR gate to reject
-        enable_right_tail_pit_track=True,
-        right_tail_min_half_life=45.0,
-        right_tail_min_net30=0.030,
-        right_tail_max_ann_to=4.0,
-        min_obs=25,
-    )
-    verdict = evaluate_v10_admission(
-        factor_id="dt_netprofit_yoy_pit",
-        pool_id="ZZ1000",
-        factor_reb=factor_reb,
-        fwd_ret_reb=fwd_ret_reb,
-        pool_mask=pool_mask,
-        config=cfg,
-    )
-    assert verdict.track == "RIGHT_TAIL_PIT_ALPHA"
 
 
 def test_fix19_pool_specialist_allowlist_blocks_broadcast() -> None:

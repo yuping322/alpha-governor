@@ -21,15 +21,12 @@ from alpha_governor.allocator import (
     resolve_family_map,
 )
 from alpha_governor.evaluation import (
-    AdmissionConfig,
     FactorState,
     LifecycleConfig,
     LifecycleManager,
     compute_correlation_penalty,
     compute_cross_sectional_corr,
-    evaluate_factor_admission,
     gram_schmidt_orthogonalize,
-    run_admission_batch,
 )
 from alpha_governor.factors import FactorRegistry
 
@@ -195,41 +192,6 @@ def test_dual_track_execution_overlay_never_force_sells_holdings() -> None:
     assert "S01" not in new_w
     assert sum(new_w.values()) == pytest.approx(1.0)
     assert max(new_w.values()) <= 0.30 + 1e-9
-
-
-def test_admission_pipeline_accepts_good_rejects_noise_and_redundant() -> None:
-    dates = pd.date_range("2023-01-02", periods=60, freq="B")
-    assets = [f"STK{i:02d}" for i in range(30)]
-    idx = pd.MultiIndex.from_product([dates, assets], names=["date", "asset"])
-
-    t_grid = np.arange(60)[:, None]
-    a_grid = np.arange(30)[None, :]
-    good_mat = np.sin(0.08 * t_grid + 0.35 * a_grid)
-    bad_noise = np.sin(1.9 * t_grid * (a_grid + 1.0))  # includes constant t=0 row -> verifies zero warnings
-    dup_mat = good_mat * 0.99 + 0.01 * np.cos(0.1 * a_grid)
-    fwd_ret = 0.012 * good_mat + 0.002 * np.cos(0.2 * t_grid + 0.5 * a_grid)
-
-    good_s = pd.Series(good_mat.ravel(), index=idx, name="F_GOOD")
-    noise_s = pd.Series(bad_noise.ravel(), index=idx, name="F_NOISE")
-    dup_s = pd.Series(dup_mat.ravel(), index=idx, name="F_DUP")
-    fwd_s = pd.Series(fwd_ret.ravel(), index=idx, name="fwd_ret")
-
-    active_panel = pd.DataFrame({"F_ACTIVE_BASE": good_mat.ravel()}, index=idx)
-    cfg = AdmissionConfig(min_dates=40, min_abs_ic=0.05, min_icir=0.3, min_half_life_days=3.0, max_abs_corr=0.65)
-
-    res_good = evaluate_factor_admission(good_s, fwd_s, config=cfg)
-    assert res_good.passed, f"Expected F_GOOD to pass, got {res_good.reject_reasons}"
-    assert res_good.placebo_p_value <= 0.05
-
-    res_noise = evaluate_factor_admission(noise_s, fwd_s, config=cfg)
-    assert not res_noise.passed
-
-    res_dup = evaluate_factor_admission(dup_s, fwd_s, active_panel=active_panel, config=cfg)
-    assert not res_dup.passed
-    assert "orthogonality" in res_dup.reject_reasons
-
-    batch = run_admission_batch(pd.DataFrame({"F_GOOD": good_s, "F_NOISE": noise_s}), fwd_s, config=cfg)
-    assert list(batch["factor_id"]) == ["F_GOOD", "F_NOISE"]
 
 
 def test_static9_and_overlays() -> None:

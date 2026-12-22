@@ -1,4 +1,4 @@
-"""Fixed-methodology, variable-factor & variable-pool batch mining engine (v9.2)."""
+"""Candidate factor generation, stock-pool masking, and factor-evaluation 6-Gate pipeline."""
 
 from .candidate_bank import (
     CANDIDATE_SPECS,
@@ -7,11 +7,10 @@ from .candidate_bank import (
     compute_candidate_factors,
     compute_v91_core_factors,
 )
-from .factory import (
-    FactorMiningFactory,
-    FactorPoolScore,
-    MiningConfig,
-    MiningReport,
+from .fe_pipeline import (
+    FEBatchAuditConfig,
+    MultiPoolAuditReport,
+    evaluate_candidates_with_factor_evaluation,
 )
 from .pool_matrix import (
     PoolDefinition,
@@ -22,14 +21,13 @@ from .pool_matrix import (
 __all__ = [
     "CANDIDATE_SPECS",
     "CandidateSpec",
-    "FactorMiningFactory",
-    "FactorPoolScore",
+    "FEBatchAuditConfig",
     "MarketDataBundle",
-    "MiningConfig",
-    "MiningReport",
+    "MultiPoolAuditReport",
     "PoolDefinition",
     "PoolMatrixBuilder",
     "PoolMatrixConfig",
     "compute_candidate_factors",
     "compute_v91_core_factors",
+    "evaluate_candidates_with_factor_evaluation",
 ]

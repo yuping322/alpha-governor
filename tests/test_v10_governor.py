@@ -18,114 +18,11 @@ from alpha_governor.clustering.residualizer import (
     WardClusterResidualizer,
     WardResidualizerConfig,
 )
-from alpha_governor.evaluation.v10_admission import (
-    detect_zero_inflation,
-    evaluate_v10_admission,
-)
 from alpha_governor.portfolio.v10_multi_horizon import (
     DualHorizonStaggeredExecutor,
     V10SleeveConfig,
     select_capped_buffered_basket,
 )
-
-
-def _make_synthetic_panel(
-    n_dates: int = 24,
-    n_syms: int = 120,
-    signal_strength: float = 0.08,
-    zero_inflate: bool = False,
-    illiquid_top: bool = False,
-    crowded_industry_top: bool = False,
-) -> dict[str, object]:
-    """Deterministic (0 RNG) synthetic panel for testing v10 admission gates."""
-    dates = pd.bdate_range("2025-01-02", periods=n_dates, freq="20B")
-    syms = [f"S{i:04d}" for i in range(n_syms)]
-    idx_grid = np.arange(n_syms, dtype=np.float64)
-
-    f_mat = np.zeros((n_dates, n_syms), dtype=np.float64)
-    r_mat = np.zeros((n_dates, n_syms), dtype=np.float64)
-    adv_mat = np.full((n_dates, n_syms), 2e8, dtype=np.float64)
-
-    for t in range(n_dates):
-        # Deterministic orthogonal wave across stocks
-        phase = (idx_grid + t * 17.0) % n_syms
-        sig = (phase / n_syms) - 0.5
-        if zero_inflate:
-            # 80% zeros, 20% bad event spikes
-            raw = np.where(phase >= 0.80 * n_syms, 2.0, 0.0)
-            f_mat[t] = raw
-            r_mat[t] = -0.04 * (raw > 0) + (0.015 + 0.025 * (t % 4)) * np.sin(idx_grid * 0.7 + t * 1.3)
-        else:
-            f_mat[t] = sig
-            r_mat[t] = signal_strength * sig + 0.015 * np.cos(idx_grid * 1.3 + t * 2.1)
-        if illiquid_top:
-            # Make top-20% picks have 0.3x median ADV20
-            adv_mat[t] = np.where(sig > 0.30, 5e7, 2e8)
-
-    ind_map = {s: f"IND_{i % 10}" for i, s in enumerate(syms)}
-    if crowded_industry_top:
-        # Force all high-signal stocks on every date into IND_0? Use static signal
-        for t in range(n_dates):
-            sig_s = (idx_grid / n_syms) - 0.5
-            f_mat[t] = sig_s
-            r_mat[t] = signal_strength * sig_s + 0.01 * np.cos(idx_grid * 1.1 + t)
-        ind_map = {s: ("IND_CROWD" if i >= int(0.75 * n_syms) else f"IND_{i % 10}") for i, s in enumerate(syms)}
-
-    f_df = pd.DataFrame(f_mat, index=dates, columns=syms)
-    r_df = pd.DataFrame(r_mat, index=dates, columns=syms)
-    adv_df = pd.DataFrame(adv_mat, index=dates, columns=syms)
-    mask = pd.DataFrame(True, index=dates, columns=syms)
-    return {"f": f_df, "r": r_df, "adv": adv_df, "mask": mask, "ind_map": ind_map}
-
-
-def test_fix16_zero_inflated_event_auto_routing() -> None:
-    """Zero-inflated event factor (>50% zeros) must route to BINARY_EVENT_GATE, not continuous quantile."""
-    syn = _make_synthetic_panel(zero_inflate=True)
-    assert detect_zero_inflation(syn["f"]) > 0.70
-    verdict = evaluate_v10_admission(
-        factor_id="touch_limit_up_open_20d",
-        pool_id="FullA_Liquid",
-        factor_reb=syn["f"],
-        fwd_ret_reb=syn["r"],
-        pool_mask=syn["mask"],
-        adv20_reb=syn["adv"],
-        ind_map=syn["ind_map"],
-    )
-    assert verdict.track == "BINARY_EVENT_GATE"
-    assert verdict.avoid_net15 > 0.01
-
-
-def test_fix11_liquidity_capacity_squeeze_rejected() -> None:
-    """Factor whose Top-20% packs into illiquid tail (<0.70x pool ADV20) must fail LONG_ALPHA."""
-    syn = _make_synthetic_panel(illiquid_top=True)
-    verdict = evaluate_v10_admission(
-        factor_id="illiquid_trap",
-        pool_id="FullA_Liquid",
-        factor_reb=syn["f"],
-        fwd_ret_reb=syn["r"],
-        pool_mask=syn["mask"],
-        adv20_reb=syn["adv"],
-        ind_map=syn["ind_map"],
-    )
-    assert verdict.top_q_adv_ratio < 0.70
-    assert verdict.checks["top_q_adv_capacity"] is False
-    assert verdict.track != "LONG_ALPHA" and verdict.track != "DUAL_TRACK"
-
-
-def test_fix15_industry_crowding_audit_rejected() -> None:
-    """Factor crowding Top-20% into a single industry (>18%) must fail industry_crowding check."""
-    syn = _make_synthetic_panel(crowded_industry_top=True)
-    verdict = evaluate_v10_admission(
-        factor_id="sector_crowd_trap",
-        pool_id="ZZ500",
-        factor_reb=syn["f"],
-        fwd_ret_reb=syn["r"],
-        pool_mask=syn["mask"],
-        adv20_reb=syn["adv"],
-        ind_map=syn["ind_map"],
-    )
-    assert verdict.max_ind_wt_q5 > 0.50
-    assert verdict.checks["industry_crowding"] is False
 
 
 def test_fix14_bounded_rank_percentile_blocks_extreme_outlier_hijack() -> None:
