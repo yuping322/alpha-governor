@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "alpha-governor"
 version = "10.1.0"
-description = "Unified zero-random-seed multi-horizon factor governance, automated admission, clustering deduplication, and dual-track execution framework."
+description = "Unified zero-random-seed candidate factor generation (evaluated via factor-evaluation), multi-horizon governance, clustering deduplication, and dual-track execution framework."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

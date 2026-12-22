@@ -30,6 +30,7 @@ def test_no_duplicate_factor_admission_engines() -> None:
         pkg_root / "evaluation" / "admission.py",
         pkg_root / "evaluation" / "v10_admission.py",
         pkg_root / "mining" / "factory.py",
+        pkg_root / "reporting" / "manifest_bridge.py",
     ]
     still_present = [str(p) for p in forbidden if p.exists()]
     assert not still_present, f"Duplicate factor admission engines must stay removed: {still_present}"

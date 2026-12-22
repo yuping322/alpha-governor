@@ -436,6 +436,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     selected_pools = None if args.pools.strip().lower() == "all" else [p.strip() for p in args.pools.split(",") if p.strip()]
     selected_families = None if args.families.strip().lower() == "all" else [f.strip().upper() for f in args.families.split(",") if f.strip()]
+    if selected_families is not None:
+        from alpha_governor.mining import CANDIDATE_SPECS
+        known_families = sorted({s.family for s in CANDIDATE_SPECS})
+        unknown = sorted(set(selected_families) - set(known_families))
+        if unknown:
+            raise ValueError(f"Unknown --families {unknown}; valid families: {known_families}")
 
     pool_builder = PoolMatrixBuilder(
         PoolMatrixConfig(
@@ -444,6 +450,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     )
     pools, cluster_labels = pool_builder.build(bundle, selected_pools=selected_pools)
+    if args.manifest_pool is not None and args.manifest_pool not in pools:
+        raise ValueError(f"Unknown --manifest-pool {args.manifest_pool!r}; available pools: {sorted(pools.keys())}")
     if cluster_labels is not None:
         bundle.cluster_labels = cluster_labels
 

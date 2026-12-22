@@ -110,7 +110,7 @@ class MultiPoolAuditReport:
             top_ex = f"{row.top_active_excess:.2%}" if pd.notna(row.top_active_excess) else "nan"
             lines.append(
                 f"| {row.pool_id} | {row.factor_name} | {row.route} | {bool(row.admitted)} "
-                f"| {int(row.effective_direction)} | {icir} | {hl} | {corr} | {top_ex} |"
+                f"| {int(row.effective_direction) if pd.notna(row.effective_direction) else 0} | {icir} | {hl} | {corr} | {top_ex} |"
             )
         return "\n".join(lines)
 
@@ -227,7 +227,7 @@ def evaluate_candidates_with_factor_evaluation(
             existing_library=lib_dict,
             directions=directions,
             primary_horizon=cfg.primary_horizon,
-            horizons=cfg.horizons,
+            horizons=tuple(sorted(set(cfg.horizons) | {cfg.primary_horizon})),
             entry_shift=cfg.entry_shift,
             min_coverage=cfg.min_coverage,
             min_cross_section=cfg.min_cross_section,

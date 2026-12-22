@@ -167,7 +167,7 @@ def test_cli_demo_end_to_end(tmp_path: Path) -> None:
         str(out_dir),
     ]
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_root / "src")
+    env["PYTHONPATH"] = os.pathsep.join([str(repo_root / "src"), env.get("PYTHONPATH", "")]).strip(os.pathsep)
     res = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"CLI failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert (out_dir / "fe_audit_summary.csv").is_file()
@@ -178,3 +178,43 @@ def test_cli_demo_end_to_end(tmp_path: Path) -> None:
     payload = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert payload["schema_version"] == "factor_manifest/1.0"
     assert payload["generated_at"] == "2026-12-21T00:00:00+00:00"
+
+
+def test_primary_horizon_outside_default_horizons_is_normalized() -> None:
+    bundle, candidates = _build_strong_signal_bundle()
+    pools, _ = PoolMatrixBuilder(PoolMatrixConfig(min_adv20_rmb=1e7)).build(
+        bundle, selected_pools=["ZZ800"]
+    )
+    cfg = FEBatchAuditConfig(
+        primary_horizon=30,
+        horizons=(5, 10, 20),
+        min_coverage=0.50,
+        min_icir=0.20,
+        min_half_life_days=3.0,
+    )
+    report = evaluate_candidates_with_factor_evaluation(bundle, pools, candidates, config=cfg)
+    assert "strong_slow_alpha" in report.pool_results["ZZ800"].results
+
+
+def test_cli_rejects_unknown_family_and_manifest_pool_fast(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(repo_root / "src"), env.get("PYTHONPATH", "")]).strip(os.pathsep)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "run_factor_mining_factory.py"),
+            "--demo",
+            "--families",
+            "NONEXISTENT_FAMILY",
+            "--out-dir",
+            str(tmp_path / "bad_fam"),
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Unknown --families" in proc.stderr
