@@ -1,0 +1,436 @@
+"""Shared strict boundary contracts for Alpha-Governor v11.1 and factor_manifest/1.0.
+
+Zero hard dependency on external evaluation packages (stdlib only).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+SCHEMA_VERSION_MANIFEST_V1 = "factor_manifest/1.0"
+
+AdmittedRoute = Literal["MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "CONDITIONAL_REGIME"]
+RegimeAffinity = Literal[-1, 0, 1]
+RegimeLabel = Literal["RISK_ON", "NEUTRAL", "RISK_OFF", "STRESS"]
+GateOp = Literal[">=", ">", "<=", "<"]
+NeutralizeMode = Literal["none", "ward_cluster", "industry_cluster_blend"]
+
+_ADMITTED_ROUTES: frozenset[str] = frozenset(
+    {"MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "CONDITIONAL_REGIME"}
+)
+_VALID_REGIME_LABELS: frozenset[str] = frozenset({"RISK_ON", "NEUTRAL", "RISK_OFF", "STRESS"})
+_VALID_GATE_OPS: frozenset[str] = frozenset({">=", ">", "<=", "<"})
+_VALID_NEUTRALIZE_MODES: frozenset[str] = frozenset(
+    {"none", "ward_cluster", "industry_cluster_blend"}
+)
+_REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
+    "schema_version",
+    "factor_compute_commit",
+    "factor_evaluation_commit",
+    "generated_at",
+    "factors",
+)
+_REQUIRED_FACTOR_KEYS: tuple[str, ...] = (
+    "route",
+    "direction",
+    "best_horizon",
+    "gate6_pass",
+)
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty str; got {value!r}")
+    return value
+
+
+def _require_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number; got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{field_name} must be finite; got {value!r}")
+    return out
+
+
+def _require_strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an int (not bool); got {value!r}")
+    return value
+
+
+def _require_regime_affinity(value: Any, field_name: str = "regime_affinity") -> RegimeAffinity:
+    val = _require_strict_int(value, field_name)
+    if val not in (-1, 0, 1):
+        raise ValueError(f"{field_name} must be in {{-1, 0, 1}}; got {val!r}")
+    return val  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class FactorMeta:
+    """Strict factor metadata contract for Alpha-Governor v11.1."""
+
+    factor_id: str
+    family: str
+    half_life_days: float = 20.0
+    base_weight: float = 1.0
+    regime_affinity: RegimeAffinity = 0
+    allowed_pools: frozenset[str] = frozenset()
+    neutralize_mode: NeutralizeMode = "industry_cluster_blend"
+    route: AdmittedRoute = "MAIN_POOL"
+    direction: Literal[-1, 1] = 1
+    gate6_pass: bool = False
+    target_regimes: frozenset[str] = frozenset()
+    conditional_icir_by_regime: Mapping[str, float] | None = None
+    off_regime_floor_ic: float | None = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.factor_id, "factor_id")
+        _require_non_empty_str(self.family, "family")
+        hl = _require_finite_float(self.half_life_days, "half_life_days")
+        if hl <= 0.0:
+            raise ValueError(f"half_life_days must be > 0; got {hl!r}")
+        object.__setattr__(self, "half_life_days", hl)
+
+        bw = _require_finite_float(self.base_weight, "base_weight")
+        if bw < 0.0:
+            raise ValueError(f"base_weight must be >= 0; got {bw!r}")
+        object.__setattr__(self, "base_weight", bw)
+
+        _require_regime_affinity(self.regime_affinity, "regime_affinity")
+
+        if isinstance(self.allowed_pools, (str, bytes)):
+            raise TypeError(
+                f"allowed_pools must be a collection of pool IDs, not {type(self.allowed_pools).__name__}"
+            )
+        pools = frozenset(self.allowed_pools)
+        for p in pools:
+            _require_non_empty_str(p, "allowed_pools entry")
+        object.__setattr__(self, "allowed_pools", pools)
+
+        if self.neutralize_mode not in _VALID_NEUTRALIZE_MODES:
+            raise ValueError(
+                f"neutralize_mode must be one of {sorted(_VALID_NEUTRALIZE_MODES)}; "
+                f"got {self.neutralize_mode!r}"
+            )
+        if self.route not in _ADMITTED_ROUTES:
+            raise ValueError(
+                f"route must be one of {sorted(_ADMITTED_ROUTES)}; got {self.route!r}"
+            )
+        d = _require_strict_int(self.direction, "direction")
+        if d not in (-1, 1):
+            raise ValueError(f"direction must be -1 or 1; got {d!r}")
+        if not isinstance(self.gate6_pass, bool):
+            raise ValueError(f"gate6_pass must be a bool; got {self.gate6_pass!r}")
+
+        if isinstance(self.target_regimes, (str, bytes)):
+            raise TypeError(
+                f"target_regimes must be a collection of regime labels, not {type(self.target_regimes).__name__}"
+            )
+        t_regs = frozenset(str(r).strip().upper() for r in self.target_regimes if str(r).strip())
+        object.__setattr__(self, "target_regimes", t_regs)
+
+        if self.conditional_icir_by_regime is not None:
+            cleaned_icir: dict[str, float] = {}
+            for k, v in self.conditional_icir_by_regime.items():
+                if v is not None:
+                    cleaned_icir[str(k).strip().upper()] = _require_finite_float(
+                        v, f"conditional_icir_by_regime[{k!r}]"
+                    )
+            object.__setattr__(self, "conditional_icir_by_regime", cleaned_icir)
+
+        if self.off_regime_floor_ic is not None:
+            object.__setattr__(
+                self,
+                "off_regime_floor_ic",
+                _require_finite_float(self.off_regime_floor_ic, "off_regime_floor_ic"),
+            )
+
+    def is_allowed_in_pool(self, pool_id: str) -> bool:
+        """Return True if factor is permitted in ``pool_id`` (empty allowlist = unrestricted)."""
+        return not self.allowed_pools or pool_id in self.allowed_pools
+
+
+@dataclass(frozen=True)
+class RegimeState:
+    """Point-in-time market regime snapshot consumed by the unified governor.
+
+    Backward-compatible with v11.0 (``mkt_vol_z``, ``shibor_z``, ``crowding_pct``)
+    while supporting v11.1 4-axis causal A-share regime state and bounded tilts.
+    """
+
+    mkt_vol_z: float | None = None
+    shibor_z: float | None = None
+    crowding_pct: float | None = None
+    breadth_z: float | None = None
+    size_spread_z: float | None = None
+    concentration_z: float | None = None
+    vol_ts_z: float | None = None
+    label: RegimeLabel = "NEUTRAL"
+    gross_tilt: float = 1.0
+    size_tilt: float = 1.0
+
+    def __post_init__(self) -> None:
+        for fname in (
+            "mkt_vol_z",
+            "shibor_z",
+            "breadth_z",
+            "size_spread_z",
+            "concentration_z",
+            "vol_ts_z",
+        ):
+            val = getattr(self, fname)
+            if val is not None:
+                object.__setattr__(self, fname, _require_finite_float(val, fname))
+
+        if self.crowding_pct is not None:
+            cp = _require_finite_float(self.crowding_pct, "crowding_pct")
+            if not (0.0 <= cp <= 1.0):
+                raise ValueError(f"crowding_pct must be in [0.0, 1.0]; got {cp!r}")
+            object.__setattr__(self, "crowding_pct", cp)
+
+        if self.label not in _VALID_REGIME_LABELS:
+            raise ValueError(
+                f"label must be one of {sorted(_VALID_REGIME_LABELS)}; got {self.label!r}"
+            )
+
+        gt = _require_finite_float(self.gross_tilt, "gross_tilt")
+        if not (0.70 <= gt <= 1.30):
+            raise ValueError(f"gross_tilt must be bounded in [0.70, 1.30]; got {gt!r}")
+        object.__setattr__(self, "gross_tilt", gt)
+
+        st = _require_finite_float(self.size_tilt, "size_tilt")
+        if not (0.70 <= st <= 1.30):
+            raise ValueError(f"size_tilt must be bounded in [0.70, 1.30]; got {st!r}")
+        object.__setattr__(self, "size_tilt", st)
+
+    @property
+    def has_four_axis_state(self) -> bool:
+        return any(
+            x is not None
+            for x in (self.breadth_z, self.size_spread_z, self.concentration_z, self.vol_ts_z)
+        )
+
+
+@dataclass(frozen=True)
+class BinaryGateRule:
+    """Hard pre-filter rule for zero-inflated event risks."""
+
+    factor_id: str
+    threshold: float
+    op: GateOp = ">="
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.factor_id, "factor_id")
+        object.__setattr__(
+            self, "threshold", _require_finite_float(self.threshold, "threshold")
+        )
+        if self.op not in _VALID_GATE_OPS:
+            raise ValueError(
+                f"op must be one of {sorted(_VALID_GATE_OPS)}; got {self.op!r}"
+            )
+
+
+@dataclass(frozen=True)
+class ContinuousAvoidGateRule:
+    """Continuous bottom/top-tail exclusion rule for Stage-1 pre-filtering."""
+
+    factor_id: str
+    drop_pct: float = 0.15
+    drop_high_tail: bool = True
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.factor_id, "factor_id")
+        dp = _require_finite_float(self.drop_pct, "drop_pct")
+        if not (0.0 < dp < 1.0):
+            raise ValueError(f"drop_pct must be in (0.0, 1.0); got {dp!r}")
+        object.__setattr__(self, "drop_pct", dp)
+        if not isinstance(self.drop_high_tail, bool):
+            raise ValueError(
+                f"drop_high_tail must be a bool; got {self.drop_high_tail!r}"
+            )
+
+
+def load_factor_metas_from_manifest(
+    path_or_dict: str | Path | Mapping[str, Any],
+    pool_id: str | None = None,
+    default_regime_affinity: RegimeAffinity = 0,
+    *,
+    family_map: Mapping[str, str] | None = None,
+    base_weight_map: Mapping[str, float] | None = None,
+    regime_affinity_map: Mapping[str, RegimeAffinity] | None = None,
+    neutralize_mode_map: Mapping[str, NeutralizeMode] | None = None,
+    default_family: str = "unclassified",
+    default_neutralize_mode: NeutralizeMode = "industry_cluster_blend",
+    allowed_routes: Collection[AdmittedRoute] | None = None,
+    require_gate6_pass: bool = False,
+) -> list[FactorMeta]:
+    """Parse and strictly validate a ``factor_manifest/1.0`` artifact into ``FactorMeta`` objects."""
+    _require_regime_affinity(default_regime_affinity, "default_regime_affinity")
+    if pool_id is not None:
+        _require_non_empty_str(pool_id, "pool_id")
+
+    if isinstance(path_or_dict, (str, Path)):
+        raw_text = Path(path_or_dict).read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    elif isinstance(path_or_dict, Mapping):
+        data = dict(path_or_dict)
+    else:
+        raise TypeError(
+            "path_or_dict must be a str, Path, or Mapping; "
+            f"got {type(path_or_dict).__name__}"
+        )
+
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Manifest root must be a JSON object; got {type(data).__name__}")
+
+    missing_top = [k for k in _REQUIRED_MANIFEST_KEYS if k not in data]
+    if missing_top:
+        raise ValueError(f"Manifest missing required top-level keys: {missing_top}")
+
+    schema_ver = data["schema_version"]
+    if schema_ver != SCHEMA_VERSION_MANIFEST_V1:
+        raise ValueError(
+            f"Unsupported schema_version {schema_ver!r}; "
+            f"expected {SCHEMA_VERSION_MANIFEST_V1!r}"
+        )
+
+    for str_key in ("factor_compute_commit", "factor_evaluation_commit", "generated_at"):
+        if not isinstance(data[str_key], str):
+            raise ValueError(
+                f"Manifest field {str_key!r} must be a str; got {type(data[str_key]).__name__}"
+            )
+
+    factors_raw = data["factors"]
+    if not isinstance(factors_raw, Mapping):
+        raise ValueError(
+            f"Manifest field 'factors' must be an object/mapping; "
+            f"got {type(factors_raw).__name__}"
+        )
+
+    route_filter: frozenset[str] | None = None
+    if allowed_routes is not None:
+        unknown = sorted({r for r in allowed_routes if r not in _ADMITTED_ROUTES})
+        if unknown:
+            raise ValueError(
+                f"Invalid allowed_routes entries: {unknown}; "
+                f"expected subset of {sorted(_ADMITTED_ROUTES)}"
+            )
+        route_filter = frozenset(allowed_routes)
+
+    allowed_pools = frozenset({pool_id}) if pool_id is not None else frozenset()
+    metas: list[FactorMeta] = []
+
+    for fid_raw, entry in sorted(factors_raw.items(), key=lambda kv: str(kv[0])):
+        fid = _require_non_empty_str(fid_raw, "factor_id")
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"Manifest entry for factor {fid!r} must be a mapping; "
+                f"got {type(entry).__name__}"
+            )
+        missing_keys = [k for k in _REQUIRED_FACTOR_KEYS if k not in entry]
+        if missing_keys:
+            raise ValueError(
+                f"Manifest entry for factor {fid!r} missing required keys: {missing_keys}"
+            )
+
+        route = entry["route"]
+        if not isinstance(route, str) or route not in _ADMITTED_ROUTES:
+            raise ValueError(
+                f"Factor {fid!r} has invalid route {route!r}; "
+                f"expected one of {sorted(_ADMITTED_ROUTES)}"
+            )
+
+        direction = _require_strict_int(entry["direction"], f"{fid}.direction")
+        if direction not in (-1, 1):
+            raise ValueError(
+                f"Factor {fid!r} has invalid direction {direction!r}; expected -1 or 1"
+            )
+
+        best_horizon = _require_strict_int(entry["best_horizon"], f"{fid}.best_horizon")
+        if best_horizon < 1:
+            raise ValueError(
+                f"Factor {fid!r} has invalid best_horizon {best_horizon!r}; expected >= 1"
+            )
+
+        gate6_pass = entry["gate6_pass"]
+        if not isinstance(gate6_pass, bool):
+            raise ValueError(
+                f"Factor {fid!r} has non-bool gate6_pass {gate6_pass!r}"
+            )
+
+        if route_filter is not None and route not in route_filter:
+            continue
+        if require_gate6_pass and not gate6_pass:
+            continue
+
+        family = family_map.get(fid, default_family) if family_map else default_family
+        if base_weight_map and fid in base_weight_map:
+            base_weight = base_weight_map[fid]
+        else:
+            base_weight = 1.0 if route in ("MAIN_POOL", "CONDITIONAL_REGIME") else 0.0
+
+        manifest_affinity = entry.get("regime_affinity")
+        if regime_affinity_map and fid in regime_affinity_map:
+            regime_affinity = regime_affinity_map[fid]
+        elif manifest_affinity is not None:
+            regime_affinity = _require_regime_affinity(manifest_affinity, f"{fid}.regime_affinity")
+        else:
+            regime_affinity = default_regime_affinity
+
+        neutralize_mode = (
+            neutralize_mode_map.get(fid, default_neutralize_mode)
+            if neutralize_mode_map
+            else default_neutralize_mode
+        )
+
+        raw_targets = entry.get("target_regimes") or ()
+        if isinstance(raw_targets, (str, bytes)):
+            raise ValueError(f"Factor {fid!r} target_regimes must be a list/collection")
+        target_regimes = frozenset(str(r).strip().upper() for r in raw_targets if str(r).strip())
+
+        cond_icir = entry.get("conditional_icir_by_regime")
+        if cond_icir is not None and not isinstance(cond_icir, Mapping):
+            raise ValueError(f"Factor {fid!r} conditional_icir_by_regime must be a mapping")
+
+        off_floor = entry.get("off_regime_floor_ic")
+
+        metas.append(
+            FactorMeta(
+                factor_id=fid,
+                family=family,
+                half_life_days=float(best_horizon),
+                base_weight=base_weight,
+                regime_affinity=regime_affinity,
+                allowed_pools=allowed_pools,
+                neutralize_mode=neutralize_mode,
+                route=route,  # type: ignore[arg-type]
+                direction=direction,  # type: ignore[arg-type]
+                gate6_pass=gate6_pass,
+                target_regimes=target_regimes,
+                conditional_icir_by_regime=cond_icir,
+                off_regime_floor_ic=off_floor,
+            )
+        )
+
+    return metas
+
+
+__all__ = [
+    "AdmittedRoute",
+    "BinaryGateRule",
+    "ContinuousAvoidGateRule",
+    "FactorMeta",
+    "GateOp",
+    "NeutralizeMode",
+    "RegimeAffinity",
+    "RegimeLabel",
+    "RegimeState",
+    "SCHEMA_VERSION_MANIFEST_V1",
+    "load_factor_metas_from_manifest",
+]

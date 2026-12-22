@@ -13,7 +13,7 @@ def is_constant_1d(values: object) -> bool:
     """Return True if a 1D array-like has <2 finite values or is numerically constant.
 
     Uses the scale-invariant tolerance ``STD_TOL * max(1.0, |mean|)`` consistent
-    with ``factor_evaluation``'s constant-input contract, preventing both:
+    with ``upstream evaluation``'s constant-input contract, preventing both:
     - false constant classification on small-scale non-constant signals (e.g. 1e-13),
     - noise amplification on large-magnitude constant signals (e.g. 1e10 + float jitter).
     """

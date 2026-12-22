@@ -4,17 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alpha-governor"
-version = "10.1.0"
-description = "Unified zero-random-seed candidate factor generation (evaluated via factor-evaluation), multi-horizon governance, clustering deduplication, and dual-track execution framework."
+version = "11.0.0"
+description = "Zero-random-seed dynamic stock clustering, factor governance, crowding/lifecycle controls, and dual-cap multi-horizon execution."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "factor-evaluation>=1.0.0",
     "numpy>=1.24",
     "pandas>=2.0",
-    "pyyaml>=6.0",
     "scipy>=1.10",
-    "pytest>=7.4",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

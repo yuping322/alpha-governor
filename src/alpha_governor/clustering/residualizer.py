@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .._numerics import is_constant_1d
-from .stock_cluster import DeterministicStockClusterer, StockClusterConfig
+from .stock_cluster import UNCLUSTERED_LABEL, DeterministicStockClusterer, StockClusterConfig
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ class WardClusterResidualizer:
         fallback: list[str] = []
         for sym in valid.index:
             cid = cluster_map.get(str(sym))
-            if cid is None:
+            if cid is None or str(cid).strip() in ("", UNCLUSTERED_LABEL):
                 fallback.append(str(sym))
             else:
                 groups.setdefault(cid, []).append(str(sym))
@@ -126,13 +126,13 @@ class WardClusterResidualizer:
                     if ok and s in returns_panel.columns
                 ]
             else:
-                elig = [str(s) for s in row.dropna().index if s in returns_panel.columns]
+                numeric_row = pd.to_numeric(row, errors="coerce").astype(np.float64)
+                finite_idx = numeric_row[np.isfinite(numeric_row)].index
+                elig = [str(s) for s in finite_idx if s in returns_panel.columns]
 
             if len(elig) < max(20, self.cfg.n_clusters * self.cfg.min_group_size):
-                # Deterministic cross-sectional demean fallback when universe is too small
-                valid = row.dropna()
-                if not valid.empty:
-                    resid.loc[dt, valid.index] = valid - float(valid.mean())
+                labels.loc[dt] = [UNCLUSTERED_LABEL for _ in factor_panel.columns]
+                resid.loc[dt] = self.residualize_cross_section(row, {})
                 continue
 
             snap = self.clusterer.fit_asof(returns_panel, dt, eligible_symbols=elig)

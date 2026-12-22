@@ -12,7 +12,7 @@ permissions:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Checkout alpha-governor
         uses: actions/checkout@v5
@@ -22,12 +22,13 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
+      - name: Install lean dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "quant-core @ git+https://github.com/yuping322/quant-core.git@v1.0.1"
-          python -m pip install "git+https://github.com/yuping322/factor-evaluation.git"
           python -m pip install -e ".[dev]"
+
+      - name: Run architecture guardrails
+        run: pytest tests/test_architecture_guard.py -q
 
       - name: Run full test suite
         run: pytest -q

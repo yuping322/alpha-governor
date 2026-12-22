@@ -1,8 +1,12 @@
-"""Zero-random-seed rolling stock-space hierarchical clustering and neutralization.
+"""Zero-random-seed rolling stock-space hierarchical clustering and neutralization (v11.1).
 
 Implements strictly causal, permutation-invariant stock clustering on trailing
-market-residualized returns so Alpha-Governor v9 can detect cross-industry
-crowding/thematic co-movement without stochastic K-Means fragility.
+residualized returns with:
+- Daily cross-sectional OLS residualization (Market + SW-L1 + ln(circ_mv)) + 4-MAD winsorization
+- Analytical dual-SVD Ledoit-Wolf shrinkage (or fixed shrinkage_lambda)
+- Cluster cardinality guardrails (min_cluster_size merge / max_cluster_size split)
+- Hungarian optimal Jaccard cluster-ID alignment across rebalances
+- 2-step hysteresis + ARI structural-drift trigger
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import squareform
 
 from .._numerics import is_constant_1d
@@ -35,6 +40,14 @@ class StockClusterConfig:
     remove_market_beta: bool = True
     vol_window_days: int = 60
     min_cluster_size_for_neutralize: int = 3
+    # v11.1 upgrades (all defaulted to preserve v11.0 backward compatibility)
+    winsorize_mad: float = 0.0
+    use_ledoit_wolf: bool = False
+    min_cluster_size: int = 1
+    max_cluster_size: int | None = None
+    min_jaccard_align: float = 0.30
+    hysteresis_confirm_steps: int = 1
+    ari_drift_threshold: float = 0.35
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,283 @@ class StockClusterSnapshot:
     cluster_vols: dict[str, float]
     n_clustered_stocks: int
     n_unclustered_stocks: int
+    ari_vs_prev: float | None = None
+    aligned_from_prev: bool = False
+    ledoit_wolf_delta: float | None = None
+
+
+def _winsorize_mad_1d(vals: np.ndarray, mad_mult: float = 4.0) -> np.ndarray:
+    """Winsorize a 1D cross-section at median +/- mad_mult * 1.4826 * MAD."""
+    if mad_mult <= 0.0:
+        return vals
+    fin = np.isfinite(vals)
+    if int(np.sum(fin)) < 4:
+        return vals
+    sub = vals[fin]
+    med = float(np.median(sub))
+    mad = float(np.median(np.abs(sub - med))) * 1.4826
+    if not np.isfinite(mad) or mad <= 1e-12:
+        return vals
+    lo = med - mad_mult * mad
+    hi = med + mad_mult * mad
+    out = vals.copy()
+    out[fin] = np.clip(sub, lo, hi)
+    return out
+
+
+def residualize_returns_ols(
+    returns_mat: np.ndarray,
+    *,
+    industry_labels: Sequence[str] | None = None,
+    log_circ_mv: np.ndarray | None = None,
+    winsorize_mad: float = 4.0,
+) -> np.ndarray:
+    """Daily cross-sectional OLS residualization on Intercept + SW-L1 dummies + ln(circ_mv).
+
+    Applies 4-MAD cross-sectional winsorization before regression to prevent
+    limit-up/down or idiosyncratic outliers from distorting OLS betas.
+    """
+    n_days, n_stocks = returns_mat.shape
+    out = returns_mat.copy()
+
+    # Build static design matrix X (n_stocks x p)
+    cols: list[np.ndarray] = [np.ones(n_stocks, dtype=np.float64)]
+    if log_circ_mv is not None and log_circ_mv.size == n_stocks:
+        mv = np.asarray(log_circ_mv, dtype=np.float64)
+        fin_mv = np.isfinite(mv)
+        if int(np.sum(fin_mv)) >= 4:
+            mv_clean = np.where(fin_mv, mv, float(np.nanmedian(mv[fin_mv])))
+            mv_std = float(np.std(mv_clean))
+            if mv_std > 1e-12:
+                cols.append((mv_clean - float(np.mean(mv_clean))) / mv_std)
+
+    if industry_labels is not None and len(industry_labels) == n_stocks:
+        clean_ind = [str(x).strip() if x is not None else "" for x in industry_labels]
+        uniq = sorted({x for x in clean_ind if x})
+        # Drop 1 reference dummy to avoid collinearity with intercept
+        for lbl in uniq[1:]:
+            d_col = np.array([1.0 if x == lbl else 0.0 for x in clean_ind], dtype=np.float64)
+            if int(np.sum(d_col)) >= 2:
+                cols.append(d_col)
+
+    X_full = np.column_stack(cols)
+    ridge_eye = 1e-6 * np.eye(X_full.shape[1], dtype=np.float64)
+
+    for t in range(n_days):
+        row = out[t]
+        if winsorize_mad > 0.0:
+            row = _winsorize_mad_1d(row, mad_mult=winsorize_mad)
+        fin = np.isfinite(row)
+        if int(np.sum(fin)) <= X_full.shape[1] + 2:
+            out[t] = row
+            continue
+        Xt = X_full[fin]
+        yt = row[fin]
+        try:
+            beta = np.linalg.solve(Xt.T @ Xt + ridge_eye, Xt.T @ yt)
+            resid = yt - Xt @ beta
+            row_out = np.full(n_stocks, np.nan, dtype=np.float64)
+            row_out[fin] = resid
+            out[t] = row_out
+        except np.linalg.LinAlgError:
+            out[t] = row
+    return out
+
+
+def ledoit_wolf_shrinkage_dual(standardized_mat: np.ndarray) -> tuple[np.ndarray, float]:
+    """Analytical Ledoit-Wolf shrinkage of correlation matrix toward Identity via dual Gram trick.
+
+    Computes optimal shrinkage intensity ``delta* in [0, 1]`` in ``O(T^2 * N)``
+    without allocating intermediate ``N x N x T`` tensors.
+    """
+    n_days, n_stocks = standardized_mat.shape
+    if n_days < 3 or n_stocks < 2:
+        return np.eye(n_stocks, dtype=np.float64), 1.0
+
+    # Sample correlation matrix S = (1/T) Z^T Z
+    S = (standardized_mat.T @ standardized_mat) / float(n_days)
+    S = 0.5 * (S + S.T)
+    np.fill_diagonal(S, 1.0)
+
+    # Target F = Identity (unit diagonal, zero off-diagonal)
+    # ||S - I||_F^2 = sum_{i!=j} S_ij^2
+    diff = S - np.eye(n_stocks, dtype=np.float64)
+    gamma = float(np.sum(diff ** 2))
+    if not np.isfinite(gamma) or gamma <= 1e-12:
+        return np.eye(n_stocks, dtype=np.float64), 1.0
+
+    # Dual-matrix identity for sum_{i,j} Var(z_ti * z_tj) / T:
+    # Let G = Z Z^T (T x T). Then sum_{i,j} (sum_t (z_ti z_tj)^2) = sum_t (sum_i z_ti^2)^2
+    # Wait: sum_{i,j} z_ti^2 z_tj^2 = (sum_i z_ti^2)^2 = diag(G)^2!
+    row_sq_sums = np.sum(standardized_mat ** 2, axis=1)  # (T,)
+    pi_sum = float(np.sum(row_sq_sums ** 2) / float(n_days ** 2) - np.sum(S ** 2) / float(n_days))
+    delta = float(np.clip(pi_sum / gamma, 0.0, 1.0)) if np.isfinite(pi_sum) else 0.20
+
+    shrunk = (1.0 - delta) * S + delta * np.eye(n_stocks, dtype=np.float64)
+    shrunk = 0.5 * (shrunk + shrunk.T)
+    shrunk = np.clip(shrunk, -1.0, 1.0)
+    np.fill_diagonal(shrunk, 1.0)
+    return shrunk, delta
+
+
+def compute_adjusted_rand_index(
+    map_a: Mapping[str, str],
+    map_b: Mapping[str, str],
+) -> float:
+    """Compute Adjusted Rand Index (ARI) between two cluster label mappings on common clustered symbols."""
+    common = sorted(
+        s
+        for s in (set(map_a.keys()) & set(map_b.keys()))
+        if map_a[s] != UNCLUSTERED_LABEL and map_b[s] != UNCLUSTERED_LABEL
+    )
+    n = len(common)
+    if n < 2:
+        return 1.0
+
+    la = [map_a[s] for s in common]
+    lb = [map_b[s] for s in common]
+    ua = {v: i for i, v in enumerate(sorted(set(la)))}
+    ub = {v: i for i, v in enumerate(sorted(set(lb)))}
+    cont = np.zeros((len(ua), len(ub)), dtype=np.float64)
+    for a, b in zip(la, lb):
+        cont[ua[a], ub[b]] += 1.0
+
+    def _comb2(x: np.ndarray | float) -> np.ndarray | float:
+        return x * (x - 1.0) * 0.5
+
+    sum_ij = float(np.sum(_comb2(cont)))
+    a_sums = np.sum(cont, axis=1)
+    b_sums = np.sum(cont, axis=0)
+    sum_a = float(np.sum(_comb2(a_sums)))
+    sum_b = float(np.sum(_comb2(b_sums)))
+    total_pairs = float(_comb2(float(n)))
+    if total_pairs <= 0.0:
+        return 1.0
+    expected = (sum_a * sum_b) / total_pairs
+    max_idx = 0.5 * (sum_a + sum_b)
+    denom = max_idx - expected
+    if abs(denom) <= 1e-12:
+        return 1.0 if abs(sum_ij - expected) <= 1e-12 else 0.0
+    return float((sum_ij - expected) / denom)
+
+
+def align_clusters_hungarian(
+    prev_map: Mapping[str, str],
+    new_map: Mapping[str, str],
+    *,
+    min_jaccard: float = 0.30,
+) -> dict[str, str]:
+    """Align new cluster IDs to previous cluster IDs via Hungarian max-Jaccard matching."""
+    prev_groups: dict[str, set[str]] = {}
+    for sym, cid in prev_map.items():
+        if cid != UNCLUSTERED_LABEL:
+            prev_groups.setdefault(cid, set()).add(sym)
+
+    new_groups: dict[str, set[str]] = {}
+    for sym, cid in new_map.items():
+        if cid != UNCLUSTERED_LABEL:
+            new_groups.setdefault(cid, set()).add(sym)
+
+    if not prev_groups or not new_groups:
+        return dict(new_map)
+
+    prev_ids = sorted(prev_groups.keys())
+    new_ids = sorted(new_groups.keys())
+    jacc = np.zeros((len(new_ids), len(prev_ids)), dtype=np.float64)
+    for i, nid in enumerate(new_ids):
+        ns = new_groups[nid]
+        for j, pid in enumerate(prev_ids):
+            ps = prev_groups[pid]
+            union = len(ns | ps)
+            jacc[i, j] = (len(ns & ps) / float(union)) if union > 0 else 0.0
+
+    row_ind, col_ind = linear_sum_assignment(-jacc)
+    rename: dict[str, str] = {}
+    used_prev: set[str] = set()
+    for r, c in zip(row_ind, col_ind):
+        if jacc[r, c] >= min_jaccard:
+            rename[new_ids[r]] = prev_ids[c]
+            used_prev.add(prev_ids[c])
+
+    # Assign deterministic unused Cxx labels to any unmatched new clusters
+    next_idx = 0
+    for nid in new_ids:
+        if nid not in rename:
+            while f"C{next_idx:02d}" in used_prev:
+                next_idx += 1
+            lbl = f"C{next_idx:02d}"
+            rename[nid] = lbl
+            used_prev.add(lbl)
+            next_idx += 1
+
+    return {
+        sym: (UNCLUSTERED_LABEL if cid == UNCLUSTERED_LABEL else rename[cid])
+        for sym, cid in new_map.items()
+    }
+
+
+def _enforce_cluster_cardinality(
+    symbols: Sequence[str],
+    raw_labels: np.ndarray,
+    dist_mat: np.ndarray,
+    *,
+    min_size: int = 1,
+    max_size: int | None = None,
+    linkage_method: Literal["average", "ward"] = "ward",
+) -> np.ndarray:
+    """Merge clusters smaller than ``min_size`` and split clusters larger than ``max_size``."""
+    labels = np.asarray(raw_labels, dtype=np.int64).copy()
+    n = labels.size
+    if n < 2:
+        return labels
+
+    # 1. Split oversized clusters deterministically
+    if max_size is not None and max_size >= 2:
+        next_label = int(np.max(labels)) + 1
+        changed = True
+        while changed:
+            changed = False
+            for cid in sorted(set(labels.tolist())):
+                idx = np.flatnonzero(labels == cid)
+                if idx.size > max_size and idx.size >= 4:
+                    sub_dist = dist_mat[np.ix_(idx, idx)]
+                    sub_cond = squareform(sub_dist, checks=False)
+                    sub_z = linkage(sub_cond, method=linkage_method)
+                    sub_lbl = fcluster(sub_z, t=2, criterion="maxclust")
+                    if len(set(sub_lbl.tolist())) > 1:
+                        labels[idx[sub_lbl == 2]] = next_label
+                        next_label += 1
+                        changed = True
+
+    # 2. Merge tiny clusters (< min_size) into nearest valid cluster by mean distance
+    if min_size > 1:
+        for _ in range(len(set(labels.tolist()))):
+            uniq, counts = np.unique(labels, return_counts=True)
+            if uniq.size <= 1:
+                break
+            small = uniq[counts < min_size]
+            if small.size == 0:
+                break
+            valid = uniq[counts >= min_size]
+            if valid.size == 0:
+                # Merge smallest into largest
+                valid = np.array([uniq[int(np.argmax(counts))]], dtype=np.int64)
+            # Deterministic order: smallest cluster ID first
+            cid = int(small[0])
+            idx_s = np.flatnonzero(labels == cid)
+            best_target = int(valid[0])
+            best_d = float("inf")
+            for tid in valid.tolist():
+                if int(tid) == cid:
+                    continue
+                idx_t = np.flatnonzero(labels == int(tid))
+                d = float(np.mean(dist_mat[np.ix_(idx_s, idx_t)]))
+                if d < best_d - 1e-12:
+                    best_d = d
+                    best_target = int(tid)
+            labels[idx_s] = best_target
+
+    return labels
 
 
 def _canonicalize_cluster_labels(
@@ -76,7 +366,7 @@ def _canonicalize_cluster_labels(
 
 
 class DeterministicStockClusterer:
-    """Strict-PIT, zero-random-seed hierarchical stock clusterer."""
+    """Strict-PIT, zero-random-seed hierarchical stock clusterer (v11.1)."""
 
     def __init__(self, config: StockClusterConfig | None = None) -> None:
         self.cfg: StockClusterConfig = config or StockClusterConfig()
@@ -88,6 +378,28 @@ class DeterministicStockClusterer:
             raise ValueError(f"n_clusters must be >= 2, got {self.cfg.n_clusters}")
         if not (0.0 <= self.cfg.shrinkage_lambda <= 1.0):
             raise ValueError(f"shrinkage_lambda must be in [0, 1], got {self.cfg.shrinkage_lambda}")
+        if self.cfg.linkage_method not in ("ward", "average"):
+            raise ValueError(f"linkage_method must be 'ward' or 'average', got {self.cfg.linkage_method!r}")
+        if self.cfg.vol_window_days < 2:
+            raise ValueError(f"vol_window_days must be >= 2, got {self.cfg.vol_window_days}")
+        if self.cfg.min_cluster_size_for_neutralize < 1:
+            raise ValueError(
+                f"min_cluster_size_for_neutralize must be >= 1, got {self.cfg.min_cluster_size_for_neutralize}"
+            )
+        if self.cfg.min_cluster_size < 1:
+            raise ValueError(f"min_cluster_size must be >= 1, got {self.cfg.min_cluster_size}")
+        if self.cfg.max_cluster_size is not None and self.cfg.max_cluster_size < 2:
+            raise ValueError(f"max_cluster_size must be >= 2, got {self.cfg.max_cluster_size}")
+        if self.cfg.hysteresis_confirm_steps < 1:
+            raise ValueError(
+                f"hysteresis_confirm_steps must be >= 1, got {self.cfg.hysteresis_confirm_steps}"
+            )
+        # Internal hysteresis migration tracker: sym -> (proposed_cid, consecutive_count)
+        self._pending_migrations: dict[str, tuple[str, int]] = {}
+
+    def reset_hysteresis(self) -> None:
+        """Clear pending cluster migration counters."""
+        self._pending_migrations.clear()
 
     def fit_asof(
         self,
@@ -95,22 +407,12 @@ class DeterministicStockClusterer:
         asof_date: Any,
         eligible_symbols: Sequence[str] | None = None,
         market_returns: pd.Series | None = None,
+        *,
+        industry_map: Mapping[str, str] | None = None,
+        log_circ_mv: Mapping[str, float] | pd.Series | None = None,
+        prev_cluster_map: Mapping[str, str] | None = None,
     ) -> StockClusterSnapshot:
-        """Fit stock clusters using strictly causal data ``date <= asof_date``.
-
-        Parameters
-        ----------
-        returns_wide : pd.DataFrame
-            Daily stock returns indexed by DatetimeIndex, columns = symbol strings.
-        asof_date : Any
-            Point-in-time cutoff date (inclusive). Any rows after ``asof_date`` are
-            strictly excluded.
-        eligible_symbols : Sequence[str], optional
-            Universe symbols to classify. Defaults to all columns of ``returns_wide``.
-        market_returns : pd.Series, optional
-            Benchmark daily return series for market-beta residualization. When omitted,
-            uses the cross-sectional equal-weighted mean of eligible stocks.
-        """
+        """Fit stock clusters using strictly causal data ``date <= asof_date``."""
         ts = pd.Timestamp(asof_date)
         if returns_wide.empty:
             all_syms = sorted({str(s) for s in (eligible_symbols or [])})
@@ -124,7 +426,10 @@ class DeterministicStockClusterer:
             )
 
         idx = pd.to_datetime(returns_wide.index)
-        causal_df = returns_wide.loc[idx <= ts]
+        causal_df = returns_wide.loc[idx <= ts].copy()
+        causal_df.index = idx[idx <= ts]
+        if not causal_df.index.is_monotonic_increasing:
+            causal_df = causal_df.sort_index(kind="mergesort")
         if causal_df.empty:
             all_syms = sorted({str(s) for s in (eligible_symbols or returns_wide.columns)})
             return StockClusterSnapshot(
@@ -175,12 +480,40 @@ class DeterministicStockClusterer:
                 n_unclustered_stocks=len(target_syms),
             )
 
-        mat = sub[clustered_syms].to_numpy(dtype=np.float64, copy=True)
+        mat = finite_sub[clustered_syms].to_numpy(dtype=np.float64, copy=True)
+
+        # v11.1 Cross-sectional OLS residualization (SW-L1 + ln(circ_mv) + 4-MAD winsor)
+        if industry_map is not None or log_circ_mv is not None or self.cfg.winsorize_mad > 0.0:
+            ind_list = (
+                [str(industry_map.get(s, "")) for s in clustered_syms]
+                if industry_map is not None
+                else None
+            )
+            mv_arr: np.ndarray | None = None
+            if log_circ_mv is not None:
+                if isinstance(log_circ_mv, pd.Series):
+                    mv_lookup = log_circ_mv.to_dict()
+                else:
+                    mv_lookup = dict(log_circ_mv)
+                mv_arr = np.array(
+                    [float(mv_lookup.get(s, np.nan)) for s in clustered_syms],
+                    dtype=np.float64,
+                )
+            mat = residualize_returns_ols(
+                mat,
+                industry_labels=ind_list,
+                log_circ_mv=mv_arr,
+                winsorize_mad=self.cfg.winsorize_mad,
+            )
 
         # Residualize against market return to isolate thematic/style co-movement
         if self.cfg.remove_market_beta:
             if market_returns is not None and not market_returns.empty:
-                mkt_series = market_returns.reindex(window_df.index).astype(np.float64)
+                mkt_clean = market_returns.copy()
+                mkt_clean.index = pd.to_datetime(mkt_clean.index)
+                if not mkt_clean.index.is_unique:
+                    mkt_clean = mkt_clean[~mkt_clean.index.duplicated(keep="last")]
+                mkt_series = mkt_clean.reindex(window_df.index).astype(np.float64)
                 mkt = mkt_series.to_numpy(dtype=np.float64)
                 if np.isfinite(mkt).sum() < min_obs:
                     mkt = np.nanmean(mat, axis=1)
@@ -188,10 +521,10 @@ class DeterministicStockClusterer:
                 mkt = np.nanmean(mat, axis=1)
 
             mkt_finite = np.isfinite(mkt)
-            if mkt_finite.sum() >= 10:
+            if mkt_finite.sum() >= 10 and not is_constant_1d(mkt[mkt_finite]):
                 mkt_centered = np.where(mkt_finite, mkt - np.nanmean(mkt[mkt_finite]), 0.0)
                 mkt_var = float(np.sum(mkt_centered ** 2))
-                if mkt_var > 1e-12:
+                if np.isfinite(mkt_var) and mkt_var > 0.0:
                     col_means = np.nanmean(mat, axis=0)
                     centered = np.where(np.isfinite(mat), mat - col_means, 0.0)
                     betas = (mkt_centered @ centered) / mkt_var
@@ -204,18 +537,26 @@ class DeterministicStockClusterer:
         # Demean and fill residual NaNs with 0.0 for correlation computation
         col_means = np.nanmean(mat, axis=0)
         centered = np.where(np.isfinite(mat), mat - col_means, 0.0)
-        norms = np.linalg.norm(centered, axis=0)
-        safe_norms = np.where(norms > 1e-12, norms, 1.0)
-        normed = centered / safe_norms
 
-        corr = normed.T @ normed
-        corr = 0.5 * (corr + corr.T)
-        corr = np.clip(corr, -1.0, 1.0)
-        np.fill_diagonal(corr, 1.0)
+        lw_delta: float | None = None
+        if self.cfg.use_ledoit_wolf:
+            col_stds = np.std(centered, axis=0, ddof=0)
+            safe_stds = np.where(np.isfinite(col_stds) & (col_stds > 1e-12), col_stds, 1.0)
+            standardized = centered / safe_stds
+            corr_shrunk, lw_delta = ledoit_wolf_shrinkage_dual(standardized)
+        else:
+            norms = np.linalg.norm(centered, axis=0)
+            safe_norms = np.where(np.isfinite(norms) & (norms > 0.0), norms, 1.0)
+            normed = centered / safe_norms
 
-        lam = self.cfg.shrinkage_lambda
-        corr_shrunk = (1.0 - lam) * corr + lam * np.eye(len(clustered_syms), dtype=np.float64)
-        np.fill_diagonal(corr_shrunk, 1.0)
+            corr = normed.T @ normed
+            corr = 0.5 * (corr + corr.T)
+            corr = np.clip(corr, -1.0, 1.0)
+            np.fill_diagonal(corr, 1.0)
+
+            lam = self.cfg.shrinkage_lambda
+            corr_shrunk = (1.0 - lam) * corr + lam * np.eye(len(clustered_syms), dtype=np.float64)
+            np.fill_diagonal(corr_shrunk, 1.0)
 
         dist_sq = np.clip(0.5 * (1.0 - corr_shrunk), 0.0, 1.0)
         dist = np.sqrt(dist_sq)
@@ -227,13 +568,65 @@ class DeterministicStockClusterer:
         z_mat = linkage(condensed, method=self.cfg.linkage_method)
         raw_labels = fcluster(z_mat, t=eff_k, criterion="maxclust")
 
+        if self.cfg.min_cluster_size > 1 or self.cfg.max_cluster_size is not None:
+            raw_labels = _enforce_cluster_cardinality(
+                clustered_syms,
+                raw_labels,
+                dist,
+                min_size=self.cfg.min_cluster_size,
+                max_size=self.cfg.max_cluster_size,
+                linkage_method=self.cfg.linkage_method,
+            )
+
         canonical = _canonicalize_cluster_labels(clustered_syms, raw_labels)
         cluster_map: dict[str, str] = dict(canonical)
         for s in unclustered_syms:
             cluster_map[s] = UNCLUSTERED_LABEL
 
+        # v11.1 Weekly Hungarian alignment + 2-step hysteresis + ARI structural-drift trigger
+        ari_val: float | None = None
+        aligned = False
+        if prev_cluster_map is not None:
+            cluster_map = align_clusters_hungarian(
+                prev_cluster_map,
+                cluster_map,
+                min_jaccard=self.cfg.min_jaccard_align,
+            )
+            aligned = True
+            ari_val = compute_adjusted_rand_index(prev_cluster_map, cluster_map)
+            if (
+                self.cfg.hysteresis_confirm_steps > 1
+                and ari_val >= self.cfg.ari_drift_threshold
+            ):
+                stabilized: dict[str, str] = {}
+                for s in clustered_syms:
+                    new_cid = cluster_map[s]
+                    old_cid = prev_cluster_map.get(s)
+                    if old_cid is None or old_cid == UNCLUSTERED_LABEL or old_cid == new_cid:
+                        self._pending_migrations.pop(s, None)
+                        stabilized[s] = new_cid
+                    else:
+                        pend = self._pending_migrations.get(s)
+                        if pend is not None and pend[0] == new_cid:
+                            cnt = pend[1] + 1
+                        else:
+                            cnt = 1
+                        if cnt >= self.cfg.hysteresis_confirm_steps:
+                            self._pending_migrations.pop(s, None)
+                            stabilized[s] = new_cid
+                        else:
+                            self._pending_migrations[s] = (new_cid, cnt)
+                            stabilized[s] = old_cid
+                for s in unclustered_syms:
+                    self._pending_migrations.pop(s, None)
+                    stabilized[s] = UNCLUSTERED_LABEL
+                cluster_map = stabilized
+            else:
+                # Structural regime shift (ARI < threshold) or confirm_steps == 1: accept immediately
+                self._pending_migrations.clear()
+
         # Compute trailing volatility per cluster and split into 2 deterministic meta-clusters
-        vol_sub = sub[clustered_syms].iloc[-self.cfg.vol_window_days :]
+        vol_sub = finite_sub[clustered_syms].iloc[-self.cfg.vol_window_days :]
         sym_vols = vol_sub.std(axis=0, ddof=1).fillna(0.0)
 
         cluster_members: dict[str, list[str]] = {}
@@ -262,6 +655,9 @@ class DeterministicStockClusterer:
             cluster_vols=cluster_vols,
             n_clustered_stocks=len(clustered_syms),
             n_unclustered_stocks=len(unclustered_syms),
+            ari_vs_prev=ari_val,
+            aligned_from_prev=aligned,
+            ledoit_wolf_delta=lw_delta,
         )
 
 
@@ -295,10 +691,19 @@ def neutralize_by_group(
     if factor_frame.empty:
         return factor_frame.copy()
 
-    df = factor_frame.astype(np.float64)
+    if min_group_size < 1:
+        raise ValueError(f"min_group_size must be >= 1, got {min_group_size}")
+    df = factor_frame.apply(pd.to_numeric, errors="coerce").astype(np.float64)
     syms = df.index.astype(str)
+
+    def _clean_lbl(val: object) -> str:
+        if val is None or (not isinstance(val, str) and bool(pd.isna(val))):
+            return UNCLUSTERED_LABEL
+        s = str(val).strip()
+        return s if s else UNCLUSTERED_LABEL
+
     groups = pd.Series(
-        [str(group_map.get(s, UNCLUSTERED_LABEL)) for s in syms],
+        [_clean_lbl(group_map.get(s, UNCLUSTERED_LABEL)) for s in syms],
         index=df.index,
         dtype=object,
     )

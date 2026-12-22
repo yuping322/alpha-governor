@@ -1,0 +1,61 @@
+version: "11.0.0"
+description: "Alpha-Governor v11.0 default config: dynamic stock clustering, unified governance, and dual-cap execution."
+
+stock_clustering:
+  lookback_days: 120
+  min_coverage_ratio: 0.80
+  n_clusters: 8
+  shrinkage_lambda: 0.20
+  linkage_method: "ward"
+  remove_market_beta: true
+  vol_window_days: 60
+  min_cluster_size_for_neutralize: 3
+
+crowding:
+  top_pct: 0.20
+  history_window: 252
+  min_history: 20
+  discount_start_pct: 0.80
+  max_discount: 0.35
+  turnover_weight: 0.40
+  valuation_weight: 0.30
+  cluster_hhi_weight: 0.30
+
+governor:
+  weight_mode: "static_prior"
+  horizon_days: 20
+  rolling_window_days: 252
+  expanding_blend: 0.75
+  shrinkage_k: 12.0
+  factor_cap: 0.15
+  family_cap: 0.30
+  long_ir_threshold: 0.05
+  veto_ir_threshold: 0.10
+  ema_alpha: 0.25
+  veto_drop_pct: 0.35
+  corr_penalty_threshold: 0.35
+  corr_max_penalty: 0.75
+  use_corr_penalty: true
+  use_lifecycle_gate: true
+  neutralize_mode: "industry_cluster_blend"
+  cluster_blend: 0.25
+  use_crowding_discount: false
+  use_meta_cluster_weights: false
+  meta_local_blend: 0.30
+  regime_tilt_min: 0.70
+  regime_tilt_max: 1.30
+  use_regime_tilt: true
+  enforce_pool_allowlist: true
+  concave_power: 1.0
+  max_total_exclusion_pct: 0.35
+
+execution:
+  top_k: 40
+  industry_cap: 0.20
+  cluster_cap: 0.35
+  unclustered_cap: 0.10
+  max_single_weight: 0.07
+  max_rebalance_turnover: 0.25
+  weighting_mode: "sqrt_cap"
+  score_tilt: 1.2
+  enforce_weight_caps: true
