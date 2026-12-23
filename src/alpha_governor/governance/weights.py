@@ -10,13 +10,15 @@ governor allocator (not in the stateless factor-evaluation library):
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from .._validation import reject_bool_numeric
 
 
 def _validate_real_numeric_dtype(dtype: Any, name: str) -> None:
@@ -300,13 +302,12 @@ def compute_correlation_penalty(
     active_ids: Sequence[str] | None = None,
 ) -> pd.Series:
     """Compute deterministic redundancy discount multipliers in ``[1 - max_penalty, 1.0]``."""
-    if not (0.0 <= threshold < 1.0):
-        raise ValueError(f"threshold must be in [0, 1), got {threshold}")
-    if not (0.0 <= max_penalty < 1.0):
-        raise ValueError(f"max_penalty must be in [0, 1), got {max_penalty}")
+    threshold = validate_float(threshold, "threshold", min_value=0.0, max_exclusive=1.0)
+    max_penalty = validate_float(max_penalty, "max_penalty", min_value=0.0, max_exclusive=1.0)
 
     if corr_matrix is None or corr_matrix.empty:
         return pd.Series(dtype=np.float64)
+    validate_unique_axes(corr_matrix, "corr_matrix")
 
     cols = [str(c) for c in corr_matrix.columns]
     if active_ids is not None:
@@ -346,15 +347,31 @@ def apply_crowding_discount(
     max_discount: float = 0.35,
 ) -> pd.Series:
     """Apply smooth piecewise-linear crowding discount to factor weights."""
+    discount_start_pct = validate_float(
+        discount_start_pct, "discount_start_pct", min_value=0.0, max_exclusive=1.0
+    )
+    max_discount = validate_float(
+        max_discount, "max_discount", min_value=0.0, max_exclusive=1.0
+    )
+    reject_bool_numeric(weights, "weights")
+    if crowding_pct is not None:
+        reject_bool_numeric(crowding_pct, "crowding_pct")
+    if weights.index.astype(str).has_duplicates:
+        raise ValueError("weights contains duplicate factor labels")
+    if crowding_pct is not None and crowding_pct.index.astype(str).has_duplicates:
+        raise ValueError("crowding_pct contains duplicate factor labels")
     w = weights.astype(np.float64).copy()
     if w.empty or crowding_pct is None or crowding_pct.empty:
         return w
-    if not (0.0 <= discount_start_pct < 1.0):
-        raise ValueError(f"discount_start_pct must be in [0, 1), got {discount_start_pct}")
-    if not (0.0 <= max_discount < 1.0):
-        raise ValueError(f"max_discount must be in [0, 1), got {max_discount}")
 
-    c_pct = crowding_pct.reindex(w.index).fillna(0.5).clip(0.0, 1.0)
+    w = w.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0)
+    c_pct = (
+        crowding_pct.reindex(w.index)
+        .astype(np.float64)
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.5)
+        .clip(0.0, 1.0)
+    )
     excess = ((c_pct - discount_start_pct) / (1.0 - discount_start_pct)).clip(0.0, 1.0)
     multipliers = 1.0 - max_discount * excess
 
@@ -387,6 +404,7 @@ def resolve_family_map(
 
 def compute_shrunk_ir(mat: np.ndarray, shrinkage_k: float = 12.0) -> np.ndarray:
     """Compute sample-size shrunk IR per factor (shape: ``(F, T_obs)``)."""
+    shrinkage_k = validate_float(shrinkage_k, "shrinkage_k", min_value=0.0)
     n_factors = mat.shape[0]
     ir = np.zeros(n_factors, dtype=np.float64)
     for f in range(n_factors):
@@ -408,14 +426,22 @@ def build_static9_invvol_ir_weights(
     max_single_weight: float = 0.30,
 ) -> dict[str, float]:
     """Deterministic zero-seed Static-9 ``InvVol x IR`` factor weighting rule."""
+    min_ir_floor = validate_float(min_ir_floor, "min_ir_floor")
+    max_single_weight = validate_float(
+        max_single_weight, "max_single_weight", min_exclusive=0.0, max_inclusive=1.0
+    )
     ids = sorted(ir_values.keys())
     if not ids:
         return {}
     raw = np.zeros(len(ids), dtype=np.float64)
     for i, fid in enumerate(ids):
-        ir_v = max(float(ir_values.get(fid, 0.0)), min_ir_floor)
-        vol_v = max(float(vol_values.get(fid, 1.0)), 1e-6)
-        raw[i] = ir_v / vol_v
+        ir_entry = ir_values.get(fid, 0.0)
+        vol_entry = vol_values.get(fid, 1.0)
+        raw_ir_v = 0.0 if (ir_entry is None or isinstance(ir_entry, (bool, np.bool_))) else float(ir_entry)
+        raw_vol_v = 1.0 if (vol_entry is None or isinstance(vol_entry, (bool, np.bool_))) else float(vol_entry)
+        ir_v = max(raw_ir_v if math.isfinite(raw_ir_v) else 0.0, min_ir_floor)
+        vol_v = max(raw_vol_v if (math.isfinite(raw_vol_v) and raw_vol_v > 0.0) else 1.0, 1e-6)
+        raw[i] = max(0.0, ir_v / vol_v)
     if raw.sum() <= 1e-12:
         raw = np.ones(len(ids), dtype=np.float64)
     raw /= raw.sum()
@@ -506,24 +532,34 @@ def project_capped_weights(
     corr_penalty: pd.Series | None = None,
 ) -> pd.Series:
     """Project shrunk IR onto the simplex with single-factor, family, and correlation penalties."""
+    factor_cap = validate_float(factor_cap, "factor_cap", min_exclusive=0.0, max_inclusive=1.0)
+    family_cap = validate_float(family_cap, "family_cap", min_exclusive=0.0, max_inclusive=1.0)
+    threshold = validate_float(threshold, "threshold")
+    if raw_ir.index.astype(str).has_duplicates:
+        raise ValueError("raw_ir contains duplicate factor labels")
+    if corr_penalty is not None and corr_penalty.index.astype(str).has_duplicates:
+        raise ValueError("corr_penalty contains duplicate factor labels")
     ids = [str(k) for k in raw_ir.index]
     n_factors = len(ids)
     if n_factors == 0:
         return pd.Series(dtype=np.float64)
 
-    active_set = set(str(k) for k in active_ids) if active_ids is not None else set(ids)
+    active_set = {str(k) for k in active_ids} if active_ids is not None else set(ids)
     active_mask = np.array([fid in active_set for fid in ids], dtype=bool)
     if not np.any(active_mask):
         return pd.Series(0.0, index=ids, dtype=np.float64)
 
-    ir_arr = raw_ir.to_numpy(dtype=np.float64)
+    ir_arr = np.where(np.isfinite(raw_ir.to_numpy(dtype=np.float64)), raw_ir.to_numpy(dtype=np.float64), 0.0)
     w = np.where(active_mask, np.maximum(ir_arr - threshold, 0.0), 0.0)
     if int(np.sum(w > 0)) < min(5, int(active_mask.sum())):
         w = np.where(active_mask, np.maximum(ir_arr, 0.0), 0.0)
 
     if corr_penalty is not None and not corr_penalty.empty:
-        pen = np.array([float(corr_penalty.get(fid, 1.0)) for fid in ids], dtype=np.float64)
-        w = w * np.clip(pen, 0.05, 1.0)
+        pen_s = corr_penalty.copy()
+        pen_s.index = pen_s.index.astype(str)
+        pen = np.array([float(pen_s.get(fid, 1.0)) for fid in ids], dtype=np.float64)
+        pen = np.where(np.isfinite(pen), np.clip(pen, 0.05, 1.0), 1.0)
+        w = w * pen
 
     if w.sum() <= 1e-12:
         w = active_mask.astype(np.float64)
@@ -548,11 +584,13 @@ def project_capped_weights(
 
 __all__ = [
     "ClusterWeightResult",
+    "EndogenousWeightConfig",
     "_enforce_simplex_caps",
     "apply_crowding_discount",
     "build_static9_invvol_ir_weights",
     "cluster_capped_weights",
     "compute_correlation_penalty",
+    "compute_endogenous_weights",
     "compute_shrunk_ir",
     "project_capped_weights",
     "resolve_family_map",
@@ -581,6 +619,44 @@ class EndogenousWeightConfig:
     eta_down: float = 0.50
     eta_up: float = 0.20
     deadband: float = 0.01
+
+    def __post_init__(self) -> None:
+        for fname in (
+            "alpha_min",
+            "alpha_max",
+            "risk_floor",
+            "downside_vol_gamma",
+            "turnover_surge_start",
+            "turnover_surge_max_pen",
+            "dd_autocorr_shrink",
+            "dd_max_decay",
+            "eta_down",
+            "eta_up",
+            "deadband",
+        ):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"{fname} must be a finite number; got {val!r}")
+        if not (0.0 < self.alpha_min <= self.alpha_max):
+            raise ValueError(
+                f"alpha_min/alpha_max must satisfy 0 < min <= max; got [{self.alpha_min}, {self.alpha_max}]"
+            )
+        if not (0.0 < self.risk_floor <= 1.0):
+            raise ValueError(f"risk_floor must be in (0, 1]; got {self.risk_floor}")
+        if self.downside_vol_gamma < 0.0:
+            raise ValueError(f"downside_vol_gamma must be >= 0; got {self.downside_vol_gamma}")
+        if self.turnover_surge_start <= 0.0:
+            raise ValueError(f"turnover_surge_start must be > 0; got {self.turnover_surge_start}")
+        if not (0.0 <= self.turnover_surge_max_pen <= 1.0):
+            raise ValueError(f"turnover_surge_max_pen must be in [0, 1]; got {self.turnover_surge_max_pen}")
+        if not (0.0 <= self.dd_autocorr_shrink <= 1.0):
+            raise ValueError(f"dd_autocorr_shrink must be in [0, 1]; got {self.dd_autocorr_shrink}")
+        if not (0.0 <= self.dd_max_decay <= 1.0):
+            raise ValueError(f"dd_max_decay must be in [0, 1]; got {self.dd_max_decay}")
+        if not (0.0 < self.eta_down <= 1.0) or not (0.0 < self.eta_up <= 1.0):
+            raise ValueError(f"eta_down and eta_up must be in (0, 1]; got ({self.eta_down}, {self.eta_up})")
+        if not (0.0 <= self.deadband <= 1.0):
+            raise ValueError(f"deadband must be in [0, 1]; got {self.deadband}")
 
 
 def compute_endogenous_weights(
@@ -617,28 +693,43 @@ def compute_endogenous_weights(
         Causal lag-1 return autocorrelation; positive shrunk autocorr amplifies drawdown decay.
     """
     cfg = config or EndogenousWeightConfig()
-    pos = {str(k): float(v) for k, v in base_weights.items() if np.isfinite(float(v)) and float(v) > 0.0}
+    pos = {
+        str(k): float(v)
+        for k, v in base_weights.items()
+        if not isinstance(v, bool) and np.isfinite(float(v)) and float(v) > 0.0
+    }
     if not pos:
         return {}
 
+    def _safe_map_float(
+        mapping: Mapping[str, float] | None,
+        key: str,
+        default: float,
+        *,
+        positive_only: bool = False,
+    ) -> float:
+        if not mapping or key not in mapping:
+            return default
+        raw_val = mapping[key]
+        if raw_val is None or isinstance(raw_val, bool):
+            return default
+        fv = float(raw_val)
+        if not np.isfinite(fv) or (positive_only and fv <= 0.0):
+            return default
+        return fv
+
     raw: dict[str, float] = {}
     for fid, w_base in pos.items():
-        mv = float(val_mult.get(fid, 1.0)) if val_mult else 1.0
-        mm = float(mom_mult.get(fid, 1.0)) if mom_mult else 1.0
-        if not np.isfinite(mv) or mv <= 0.0:
-            mv = 1.0
-        if not np.isfinite(mm) or mm <= 0.0:
-            mm = 1.0
+        mv = _safe_map_float(val_mult, fid, 1.0, positive_only=True)
+        mm = _safe_map_float(mom_mult, fid, 1.0, positive_only=True)
         alpha_mult = float(np.clip(mv * mm, cfg.alpha_min, cfg.alpha_max))
 
         # Causal downside-vol scaling (gamma = 0.5)
-        dvr = float(downside_vol_ratio.get(fid, 1.0)) if downside_vol_ratio else 1.0
-        dvr = dvr if (np.isfinite(dvr) and dvr > 0.0) else 1.0
+        dvr = _safe_map_float(downside_vol_ratio, fid, 1.0, positive_only=True)
         m_vol = float(np.clip(dvr ** (-cfg.downside_vol_gamma), 0.35, 1.25))
 
         # Top-decile turnover surge crowding penalty
-        tsr = float(turnover_surge_ratio.get(fid, 1.0)) if turnover_surge_ratio else 1.0
-        tsr = tsr if np.isfinite(tsr) else 1.0
+        tsr = _safe_map_float(turnover_surge_ratio, fid, 1.0)
         if tsr > cfg.turnover_surge_start:
             excess = min(1.0, (tsr - cfg.turnover_surge_start) / max(cfg.turnover_surge_start, 0.5))
             m_turn = 1.0 - cfg.turnover_surge_max_pen * excess
@@ -647,10 +738,8 @@ def compute_endogenous_weights(
         m_risk = m_vol * m_turn
 
         # Lag-1 shrunk autocorrelation drawdown decay
-        dd = float(drawdown_z.get(fid, 0.0)) if drawdown_z else 0.0
-        dd = max(0.0, dd) if np.isfinite(dd) else 0.0
-        ac = float(lag1_autocorr.get(fid, 0.0)) if lag1_autocorr else 0.0
-        ac = float(np.clip(ac, -1.0, 1.0)) if np.isfinite(ac) else 0.0
+        dd = max(0.0, _safe_map_float(drawdown_z, fid, 0.0))
+        ac = float(np.clip(_safe_map_float(lag1_autocorr, fid, 0.0), -1.0, 1.0))
         shrunk_pos_ac = max(0.0, ac * cfg.dd_autocorr_shrink)
         dd_decay = min(cfg.dd_max_decay, dd * (0.15 + 0.35 * shrunk_pos_ac))
         m_dd = max(0.20, 1.0 - dd_decay)
@@ -669,7 +758,13 @@ def compute_endogenous_weights(
         return target
 
     # Asymmetric EMA + deadband
-    prev_clean = {k: max(0.0, float(prev_weights.get(k, 0.0))) for k in target}
+    prev_clean: dict[str, float] = {}
+    for k in target:
+        raw_p = prev_weights.get(k, 0.0)
+        if not isinstance(raw_p, bool) and np.isfinite(float(raw_p)) and float(raw_p) > 0.0:
+            prev_clean[k] = float(raw_p)
+        else:
+            prev_clean[k] = 0.0
     prev_sum = sum(prev_clean.values())
     if prev_sum <= 1e-12:
         return target

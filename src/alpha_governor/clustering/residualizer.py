@@ -13,7 +13,18 @@ import numpy as np
 import pandas as pd
 
 from .._numerics import is_constant_1d
-from .stock_cluster import UNCLUSTERED_LABEL, DeterministicStockClusterer, StockClusterConfig
+from .._validation import (
+    reject_bool_numeric,
+    require_bool,
+    require_float,
+    require_int,
+    require_unique_str_index,
+)
+from .stock_cluster import (
+    UNCLUSTERED_LABEL,
+    DeterministicStockClusterer,
+    StockClusterConfig,
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +37,14 @@ class WardResidualizerConfig:
     shrinkage_lambda: float = 0.20
     min_group_size: int = 5
     standardize_within_cluster: bool = False
+
+    def __post_init__(self) -> None:
+        require_int(self.lookback_days, "lookback_days", min_value=2)
+        require_float(self.min_coverage_ratio, "min_coverage_ratio", min_exclusive=0.0, max_value=1.0)
+        require_int(self.n_clusters, "n_clusters", min_value=1)
+        require_float(self.shrinkage_lambda, "shrinkage_lambda", min_value=0.0, max_value=1.0)
+        require_int(self.min_group_size, "min_group_size", min_value=1)
+        require_bool(self.standardize_within_cluster, "standardize_within_cluster")
 
 
 class WardClusterResidualizer:
@@ -53,10 +72,13 @@ class WardClusterResidualizer:
         Stocks in clusters smaller than ``min_group_size`` or unclustered fall back
         to cross-sectional demeaning so coverage is never silently dropped.
         """
-        out = pd.Series(np.nan, index=raw_scores.index, dtype=np.float64)
-        numeric = pd.to_numeric(raw_scores, errors="coerce").astype(np.float64)
+        reject_bool_numeric(raw_scores, "raw_scores")
+        clean_scores = require_unique_str_index(raw_scores, "raw_scores")
+        out = pd.Series(np.nan, index=clean_scores.index, dtype=np.float64)
+        numeric = pd.to_numeric(clean_scores, errors="coerce").astype(np.float64)
         valid = numeric[np.isfinite(numeric)]
         if valid.empty:
+            out.index = raw_scores.index
             return out
 
         global_mean = float(valid.mean())
@@ -102,6 +124,7 @@ class WardClusterResidualizer:
             else:
                 out.loc[fallback] = vals - global_mean
 
+        out.index = raw_scores.index
         return out
 
     def fit_transform_panel(
@@ -114,16 +137,23 @@ class WardClusterResidualizer:
 
         Returns ``(residualized_panel, cluster_labels_panel)``.
         """
+        reject_bool_numeric(factor_panel, "factor_panel")
+        reject_bool_numeric(returns_panel, "returns_panel")
+        if factor_panel.index.has_duplicates:
+            raise ValueError("factor_panel contains duplicate date index labels")
+        if factor_panel.columns.astype(str).has_duplicates:
+            raise ValueError("factor_panel contains duplicate symbol columns")
         resid = pd.DataFrame(np.nan, index=factor_panel.index, columns=factor_panel.columns, dtype=np.float64)
         labels = pd.DataFrame(index=factor_panel.index, columns=factor_panel.columns, dtype=object)
 
         for dt in factor_panel.index:
             row = factor_panel.loc[dt]
             if eligible_mask is not None and dt in eligible_mask.index:
+                aligned_mask = eligible_mask.loc[dt].reindex(factor_panel.columns, fill_value=False)
                 elig = [
                     str(s)
-                    for s, ok in zip(factor_panel.columns, eligible_mask.loc[dt].to_numpy())
-                    if ok and s in returns_panel.columns
+                    for s, ok in zip(factor_panel.columns, aligned_mask.to_numpy())
+                    if bool(ok) and s in returns_panel.columns
                 ]
             else:
                 numeric_row = pd.to_numeric(row, errors="coerce").astype(np.float64)

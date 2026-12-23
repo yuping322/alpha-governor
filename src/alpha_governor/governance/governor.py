@@ -15,6 +15,14 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from .._validation import (
+    reject_bool_numeric,
+    require_bool,
+    require_float,
+    require_int,
+    require_unique_str_index,
+    sanitize_finite_weights,
+)
 from ..clustering import apply_neutralization
 from ..clustering.stock_cluster import META_HIGH_VOL, META_LOW_VOL
 from ..contracts import (
@@ -36,10 +44,15 @@ from .weights import (
 )
 
 WeightMode = Literal["static_prior", "causal_shrunk_ir"]
+_ALPHA_RANKING_ROUTES: frozenset[str] = frozenset(
+    {"MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"}
+)
 
 
 def bounded_rank_percentile(series: pd.Series, concave_power: float = 1.0) -> pd.Series:
     """Map cross-section strictly into ``[0, 1]`` rank percentiles."""
+    cp = require_float(concave_power, "concave_power", min_exclusive=0.0)
+    reject_bool_numeric(series, "series")
     numeric = pd.to_numeric(series, errors="coerce").astype(np.float64)
     valid = numeric[np.isfinite(numeric)]
     out = pd.Series(np.nan, index=series.index, dtype=np.float64)
@@ -48,8 +61,8 @@ def bounded_rank_percentile(series: pd.Series, concave_power: float = 1.0) -> pd
             out.loc[valid.index] = 0.5
         return out
     pct = valid.rank(method="average", pct=True).astype(np.float64)
-    if concave_power != 1.0 and concave_power > 0.0:
-        pct = np.power(pct.clip(0.0, 1.0), concave_power)
+    if cp != 1.0:
+        pct = np.power(pct.clip(0.0, 1.0), cp)
     out.loc[valid.index] = pct
     return out
 
@@ -99,6 +112,50 @@ class UnifiedGovernorConfig:
     use_meta_cluster_weights: bool = False
     meta_local_blend: float = 0.30
 
+    def __post_init__(self) -> None:
+        if self.weight_mode not in ("static_prior", "causal_shrunk_ir"):
+            raise ValueError(
+                f"Unsupported weight_mode: {self.weight_mode!r}. "
+                "Expected 'static_prior' or 'causal_shrunk_ir'."
+            )
+        if self.neutralize_mode not in ("none", "ward_cluster", "industry_cluster_blend"):
+            raise ValueError(
+                f"Unsupported neutralize_mode: {self.neutralize_mode!r}. "
+                "Expected 'none', 'ward_cluster', or 'industry_cluster_blend'."
+            )
+        for bname in (
+            "use_lifecycle_gate",
+            "use_crowding_discount",
+            "use_regime_tilt",
+            "enforce_pool_allowlist",
+            "use_corr_penalty",
+            "use_meta_cluster_weights",
+        ):
+            require_bool(getattr(self, bname), bname)
+        require_float(self.crowding_start_pct, "crowding_start_pct", min_value=0.0, max_exclusive=1.0)
+        require_float(self.crowding_max_discount, "crowding_max_discount", min_value=0.0, max_exclusive=1.0)
+        require_float(self.max_total_exclusion_pct, "max_total_exclusion_pct", min_value=0.0, max_value=1.0)
+        require_float(self.cluster_blend, "cluster_blend", min_value=0.0, max_value=1.0)
+        require_int(self.min_group_size, "min_group_size", min_value=1)
+        require_float(self.concave_power, "concave_power", min_exclusive=0.0)
+        tmin = require_float(self.regime_tilt_min, "regime_tilt_min", min_value=0.70, max_value=1.30)
+        tmax = require_float(self.regime_tilt_max, "regime_tilt_max", min_value=0.70, max_value=1.30)
+        if tmin > tmax:
+            raise ValueError(f"regime_tilt_min ({tmin}) must be <= regime_tilt_max ({tmax})")
+        require_int(self.horizon_days, "horizon_days", min_value=1)
+        require_int(self.rolling_window_days, "rolling_window_days", min_value=2)
+        require_float(self.expanding_blend, "expanding_blend", min_value=0.0, max_value=1.0)
+        require_float(self.shrinkage_k, "shrinkage_k", min_value=0.0)
+        require_float(self.factor_cap, "factor_cap", min_exclusive=0.0, max_value=1.0)
+        require_float(self.family_cap, "family_cap", min_exclusive=0.0, max_value=1.0)
+        require_float(self.long_ir_threshold, "long_ir_threshold")
+        require_float(self.veto_ir_threshold, "veto_ir_threshold")
+        require_float(self.ema_alpha, "ema_alpha", min_exclusive=0.0, max_value=1.0)
+        require_float(self.veto_drop_pct, "veto_drop_pct", min_value=0.0, max_value=1.0)
+        require_float(self.corr_penalty_threshold, "corr_penalty_threshold", min_value=0.0, max_value=1.0)
+        require_float(self.corr_max_penalty, "corr_max_penalty", min_value=0.0, max_value=1.0)
+        require_float(self.meta_local_blend, "meta_local_blend", min_value=0.0, max_value=1.0)
+
 
 class _CausalPoolState:
     """Isolated EMA state for a single causal governor track (global or meta-cluster)."""
@@ -120,12 +177,18 @@ class UnifiedAlphaGovernor:
         lifecycle_manager: LifecycleManager | None = None,
     ) -> None:
         self.cfg: UnifiedGovernorConfig = config or UnifiedGovernorConfig()
+        self.factor_meta: dict[str, FactorMeta] = {}
         if isinstance(factor_metas, Mapping):
-            self.factor_meta: dict[str, FactorMeta] = {
-                str(k): v for k, v in factor_metas.items()
-            }
+            for k, v in factor_metas.items():
+                sk = str(k)
+                if sk in self.factor_meta:
+                    raise ValueError(f"Duplicate factor_id in factor_metas: {sk!r}")
+                self.factor_meta[sk] = v
         else:
-            self.factor_meta = {m.factor_id: m for m in factor_metas}
+            for m in factor_metas:
+                if m.factor_id in self.factor_meta:
+                    raise ValueError(f"Duplicate factor_id in factor_metas: {m.factor_id!r}")
+                self.factor_meta[m.factor_id] = m
 
         if not self.factor_meta:
             raise ValueError("factor_metas must be non-empty.")
@@ -133,7 +196,8 @@ class UnifiedAlphaGovernor:
         self.factor_ids: list[str] = list(self.factor_meta.keys())
         if custom_weights is not None:
             self.base_weights: dict[str, float] = {
-                str(k): float(v) for k, v in custom_weights.items()
+                str(k): require_float(v, f"custom_weights[{k!r}]", min_value=0.0)
+                for k, v in custom_weights.items()
             }
         else:
             self.base_weights = {
@@ -165,6 +229,19 @@ class UnifiedAlphaGovernor:
     # ------------------------------------------------------------------
     # Shared governance helpers
     # ------------------------------------------------------------------
+
+    def _is_alpha_ranking_eligible(self, fid: str) -> bool:
+        meta = self.factor_meta.get(fid)
+        if meta is not None:
+            if meta.route not in _ALPHA_RANKING_ROUTES:
+                return False
+            if (
+                self.cfg.enforce_pool_allowlist
+                and self.cfg.pool_id is not None
+                and not meta.is_allowed_in_pool(self.cfg.pool_id)
+            ):
+                return False
+        return True
 
     def _resolve_active_ids(
         self,
@@ -254,13 +331,7 @@ class UnifiedAlphaGovernor:
         for fid, wt in self.base_weights.items():
             if fid not in avail_set or wt <= 0.0:
                 continue
-            meta = self.factor_meta.get(fid)
-            if (
-                self.cfg.enforce_pool_allowlist
-                and self.cfg.pool_id is not None
-                and meta is not None
-                and not meta.is_allowed_in_pool(self.cfg.pool_id)
-            ):
+            if not self._is_alpha_ranking_eligible(fid):
                 continue
             eligible[fid] = wt
 
@@ -332,8 +403,14 @@ class UnifiedAlphaGovernor:
             s_uni = pd.Series(uni, index=self.factor_ids, dtype=np.float64)
             return s_uni, s_uni.copy()
 
-        l_exp = long_ex_df.iloc[g_exp][self.factor_ids].to_numpy(dtype=np.float64).T
-        v_exp = veto_ex_df.iloc[g_exp][self.factor_ids].to_numpy(dtype=np.float64).T
+        missing_l = [fid for fid in live_ids if fid not in long_ex_df.columns]
+        missing_v = [fid for fid in live_ids if fid not in veto_ex_df.columns]
+        if missing_l or missing_v:
+            raise KeyError(
+                f"Missing live factor columns: long_ex_df={missing_l}, veto_ex_df={missing_v}"
+            )
+        l_exp = long_ex_df.iloc[g_exp].reindex(columns=self.factor_ids).to_numpy(dtype=np.float64).T
+        v_exp = veto_ex_df.iloc[g_exp].reindex(columns=self.factor_ids).to_numpy(dtype=np.float64).T
         ir_l_arr = compute_shrunk_ir(l_exp, self.cfg.shrinkage_k)
         ir_v_arr = compute_shrunk_ir(v_exp, self.cfg.shrinkage_k)
 
@@ -343,8 +420,8 @@ class UnifiedAlphaGovernor:
             if (cutoff - self.cfg.rolling_window_days) <= s <= cutoff
         ]
         if len(g_roll) >= 12:
-            l_r = long_ex_df.iloc[g_roll][self.factor_ids].to_numpy(dtype=np.float64).T
-            v_r = veto_ex_df.iloc[g_roll][self.factor_ids].to_numpy(dtype=np.float64).T
+            l_r = long_ex_df.iloc[g_roll].reindex(columns=self.factor_ids).to_numpy(dtype=np.float64).T
+            v_r = veto_ex_df.iloc[g_roll].reindex(columns=self.factor_ids).to_numpy(dtype=np.float64).T
             b = self.cfg.expanding_blend
             ir_l_arr = b * ir_l_arr + (1.0 - b) * compute_shrunk_ir(l_r, self.cfg.shrinkage_k)
             ir_v_arr = b * ir_v_arr + (1.0 - b) * compute_shrunk_ir(v_r, self.cfg.shrinkage_k)
@@ -402,9 +479,13 @@ class UnifiedAlphaGovernor:
         meta_veto_ex_dfs: Mapping[str, pd.DataFrame] | None = None,
     ) -> tuple[pd.Series, pd.Series, dict[str, tuple[pd.Series, pd.Series]]]:
         """Compute strictly causal shrunk-IR weights with crowding discount and optional meta-clusters."""
+        t = require_int(t, "t")
+        reject_bool_numeric(long_ex_df, "long_ex_df")
+        reject_bool_numeric(veto_ex_df, "veto_ex_df")
+        alpha_candidates = [fid for fid in self.factor_ids if self._is_alpha_ranking_eligible(fid)]
         live_ids = self._resolve_active_ids(
             asof_date=t,
-            candidate_ids=self.factor_ids,
+            candidate_ids=alpha_candidates,
             metrics_df=metrics_df,
             data_health_ok=data_health_ok,
             explicit_active_ids=active_ids,
@@ -476,9 +557,8 @@ class UnifiedAlphaGovernor:
             raw = gate_inputs.get(rule.factor_id)
             if raw is None or raw.empty:
                 continue
-            if raw.index.astype(str).has_duplicates:
-                raise ValueError(f"gate_inputs[{rule.factor_id!r}] contains duplicate symbol labels")
-            s = pd.to_numeric(raw, errors="coerce").reindex(idx)
+            raw_clean = require_unique_str_index(raw, f"gate_inputs[{rule.factor_id!r}]")
+            s = pd.to_numeric(raw_clean, errors="coerce").reindex(idx)
             finite = s.notna() & np.isfinite(s.to_numpy(dtype=np.float64))
             if rule.op == ">=":
                 hit = finite & (s >= rule.threshold)
@@ -495,9 +575,8 @@ class UnifiedAlphaGovernor:
             raw = gate_inputs.get(rule.factor_id)
             if raw is None or raw.empty:
                 continue
-            if raw.index.astype(str).has_duplicates:
-                raise ValueError(f"gate_inputs[{rule.factor_id!r}] contains duplicate symbol labels")
-            s = pd.to_numeric(raw, errors="coerce").reindex(idx)
+            raw_clean = require_unique_str_index(raw, f"gate_inputs[{rule.factor_id!r}]")
+            s = pd.to_numeric(raw_clean, errors="coerce").reindex(idx)
             finite = s.notna() & np.isfinite(s.to_numpy(dtype=np.float64))
             valid = s[finite]
             if len(valid) < 5:
@@ -552,7 +631,7 @@ class UnifiedAlphaGovernor:
             if self.cfg.weight_mode == "causal_shrunk_ir":
                 raise ValueError(
                     "weights must be provided when weight_mode='causal_shrunk_ir' "
-                    "(compute them via compute_causal_ir_weights first)"
+                    "(compute them via compute_causal_weights first)"
                 )
             w_series = self.compute_static_prior_weights(
                 list(alpha_inputs.keys()),
@@ -565,10 +644,11 @@ class UnifiedAlphaGovernor:
             )
             used_weights = {str(k): float(v) for k, v in w_series.items() if float(v) > 0.0}
         else:
+            clean_w = sanitize_finite_weights(weights, require_positive=True)
             raw_w = {
-                str(k): float(v)
-                for k, v in weights.items()
-                if str(k) in alpha_inputs and float(v) > 0.0
+                k: v
+                for k, v in clean_w.items()
+                if k in alpha_inputs and self._is_alpha_ranking_eligible(k)
             }
             tot = sum(raw_w.values())
             used_weights = {k: v / tot for k, v in raw_w.items()} if tot > 1e-12 else {}
@@ -580,9 +660,7 @@ class UnifiedAlphaGovernor:
         # Assemble factor frame (applying FactorMeta.direction) & optional neutralization
         aligned_cols: dict[str, pd.Series] = {}
         for fid in sorted(used_weights.keys()):
-            raw_s = alpha_inputs[fid]
-            if raw_s.index.astype(str).has_duplicates:
-                raise ValueError(f"alpha_inputs[{fid!r}] contains duplicate symbol labels")
+            raw_s = require_unique_str_index(alpha_inputs[fid], f"alpha_inputs[{fid!r}]")
             meta = self.factor_meta.get(fid)
             sign = float(meta.direction) if meta is not None else 1.0
             aligned_cols[fid] = pd.to_numeric(raw_s, errors="coerce").reindex(idx) * sign

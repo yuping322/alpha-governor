@@ -14,6 +14,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .._validation import (
+    reject_bool_numeric,
+    require_float,
+    require_int,
+    require_unique_str_index,
+)
+
 
 @dataclass(frozen=True)
 class CrowdingConfig:
@@ -27,6 +34,20 @@ class CrowdingConfig:
     turnover_weight: float = 0.40
     valuation_weight: float = 0.30
     cluster_hhi_weight: float = 0.30
+
+    def __post_init__(self) -> None:
+        require_float(self.top_pct, "top_pct", min_exclusive=0.0, max_value=1.0)
+        require_int(self.history_window, "history_window", min_value=2)
+        require_int(self.min_history, "min_history", min_value=1)
+        if self.min_history > self.history_window:
+            raise ValueError(
+                f"min_history ({self.min_history}) must be <= history_window ({self.history_window})"
+            )
+        require_float(self.discount_start_pct, "discount_start_pct", min_value=0.0, max_exclusive=1.0)
+        require_float(self.max_discount, "max_discount", min_value=0.0, max_exclusive=1.0)
+        require_float(self.turnover_weight, "turnover_weight", min_value=0.0)
+        require_float(self.valuation_weight, "valuation_weight", min_value=0.0)
+        require_float(self.cluster_hhi_weight, "cluster_hhi_weight", min_value=0.0)
 
 
 def _normalized_hhi(labels: list[str]) -> float:
@@ -60,18 +81,33 @@ def compute_cross_sectional_crowding_raw(
     3. Dynamic cluster concentration (HHI) of top-ranked picks
     """
     c = cfg or CrowdingConfig()
+    reject_bool_numeric(factor_frame, "factor_frame")
+    if turnover_series is not None:
+        reject_bool_numeric(turnover_series, "turnover_series")
+    if valuation_series is not None:
+        reject_bool_numeric(valuation_series, "valuation_series")
+    if factor_frame.columns.astype(str).has_duplicates:
+        raise ValueError("factor_frame contains duplicate factor columns")
     cols = list(factor_frame.columns)
     if factor_frame.empty or not cols:
         return pd.Series(dtype=np.float64)
 
     syms = factor_frame.index.astype(str)
+    if syms.has_duplicates:
+        raise ValueError("factor_frame contains duplicate symbol labels")
     to_s = (
-        turnover_series.reindex(syms).astype(np.float64)
+        require_unique_str_index(turnover_series, "turnover_series")
+        .reindex(syms)
+        .astype(np.float64)
+        .replace([np.inf, -np.inf], np.nan)
         if turnover_series is not None
         else None
     )
     val_s = (
-        valuation_series.reindex(syms).astype(np.float64)
+        require_unique_str_index(valuation_series, "valuation_series")
+        .reindex(syms)
+        .astype(np.float64)
+        .replace([np.inf, -np.inf], np.nan)
         if valuation_series is not None
         else None
     )
@@ -89,7 +125,7 @@ def compute_cross_sectional_crowding_raw(
 
     out: dict[str, float] = {}
     for col in cols:
-        s = factor_frame[col].astype(np.float64).dropna()
+        s = factor_frame[col].astype(np.float64).replace([np.inf, -np.inf], np.nan).dropna()
         if len(s) < 5:
             out[col] = np.nan
             continue
@@ -138,19 +174,27 @@ def compute_causal_crowding_percentile(
     (fewer than ``min_history`` observations), returns neutral 0.50.
     """
     c = cfg or CrowdingConfig()
+    reject_bool_numeric(raw_history, "raw_history")
+    if raw_history.columns.astype(str).has_duplicates:
+        raise ValueError("raw_history contains duplicate factor columns")
     cols = list(raw_history.columns)
     if raw_history.empty or not cols:
         return pd.Series(dtype=np.float64)
 
     ts = pd.Timestamp(asof_date)
     idx = pd.to_datetime(raw_history.index)
-    causal = raw_history.loc[idx <= ts].iloc[-c.history_window :]
+    if idx.has_duplicates:
+        raise ValueError("raw_history index must not contain duplicate dates")
+    order = np.argsort(idx.to_numpy(), kind="mergesort")
+    sorted_hist = raw_history.iloc[order]
+    sorted_idx = idx[order]
+    causal = sorted_hist.loc[sorted_idx <= ts].iloc[-c.history_window :]
     if causal.empty:
         return pd.Series(0.5, index=cols, dtype=np.float64)
 
     pcts: dict[str, float] = {}
     for col in cols:
-        series = causal[col].astype(np.float64).dropna()
+        series = causal[col].astype(np.float64).replace([np.inf, -np.inf], np.nan).dropna()
         if len(series) < c.min_history:
             pcts[col] = 0.5
             continue

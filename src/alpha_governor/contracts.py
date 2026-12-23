@@ -5,23 +5,25 @@ Zero hard dependency on external evaluation packages (stdlib only).
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass
 import json
 import math
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 SCHEMA_VERSION_MANIFEST_V1 = "factor_manifest/1.0"
 
-AdmittedRoute = Literal["MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "CONDITIONAL_REGIME"]
+AdmittedRoute = Literal[
+    "MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED", "CONDITIONAL_REGIME"
+]
 RegimeAffinity = Literal[-1, 0, 1]
 RegimeLabel = Literal["RISK_ON", "NEUTRAL", "RISK_OFF", "STRESS"]
 GateOp = Literal[">=", ">", "<=", "<"]
 NeutralizeMode = Literal["none", "ward_cluster", "industry_cluster_blend"]
 
 _ADMITTED_ROUTES: frozenset[str] = frozenset(
-    {"MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "CONDITIONAL_REGIME"}
+    {"MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED", "CONDITIONAL_REGIME"}
 )
 _VALID_REGIME_LABELS: frozenset[str] = frozenset({"RISK_ON", "NEUTRAL", "RISK_OFF", "STRESS"})
 _VALID_GATE_OPS: frozenset[str] = frozenset({">=", ">", "<=", "<"})
@@ -51,7 +53,7 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
 
 def _require_finite_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be a finite number; got {value!r}")
+        raise TypeError(f"{field_name} must be a finite number; got {value!r}")
     out = float(value)
     if not math.isfinite(out):
         raise ValueError(f"{field_name} must be finite; got {value!r}")
@@ -60,7 +62,7 @@ def _require_finite_float(value: Any, field_name: str) -> float:
 
 def _require_strict_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field_name} must be an int (not bool); got {value!r}")
+        raise TypeError(f"{field_name} must be an int (not bool); got {value!r}")
     return value
 
 
@@ -88,6 +90,8 @@ class FactorMeta:
     target_regimes: frozenset[str] = frozenset()
     conditional_icir_by_regime: Mapping[str, float] | None = None
     off_regime_floor_ic: float | None = None
+    valid_regime: str = ""
+    eval_window_days: int = 0
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.factor_id, "factor_id")
@@ -126,7 +130,7 @@ class FactorMeta:
         if d not in (-1, 1):
             raise ValueError(f"direction must be -1 or 1; got {d!r}")
         if not isinstance(self.gate6_pass, bool):
-            raise ValueError(f"gate6_pass must be a bool; got {self.gate6_pass!r}")
+            raise TypeError(f"gate6_pass must be a bool; got {self.gate6_pass!r}")
 
         if isinstance(self.target_regimes, (str, bytes)):
             raise TypeError(
@@ -144,6 +148,11 @@ class FactorMeta:
                     )
             object.__setattr__(self, "conditional_icir_by_regime", cleaned_icir)
 
+        if not isinstance(self.valid_regime, str):
+            raise TypeError(f"valid_regime must be a str; got {self.valid_regime!r}")
+        ew = _require_strict_int(self.eval_window_days, "eval_window_days")
+        if ew < 0:
+            raise ValueError(f"eval_window_days must be >= 0; got {ew!r}")
         if self.off_regime_floor_ic is not None:
             object.__setattr__(
                 self,
@@ -251,7 +260,7 @@ class ContinuousAvoidGateRule:
             raise ValueError(f"drop_pct must be in (0.0, 1.0); got {dp!r}")
         object.__setattr__(self, "drop_pct", dp)
         if not isinstance(self.drop_high_tail, bool):
-            raise ValueError(
+            raise TypeError(
                 f"drop_high_tail must be a bool; got {self.drop_high_tail!r}"
             )
 
@@ -274,6 +283,8 @@ def load_factor_metas_from_manifest(
     _require_regime_affinity(default_regime_affinity, "default_regime_affinity")
     if pool_id is not None:
         _require_non_empty_str(pool_id, "pool_id")
+    if not isinstance(require_gate6_pass, bool):
+        raise TypeError(f"require_gate6_pass must be a bool; got {require_gate6_pass!r}")
 
     if isinstance(path_or_dict, (str, Path)):
         raw_text = Path(path_or_dict).read_text(encoding="utf-8")
@@ -287,7 +298,7 @@ def load_factor_metas_from_manifest(
         )
 
     if not isinstance(data, Mapping):
-        raise ValueError(f"Manifest root must be a JSON object; got {type(data).__name__}")
+        raise TypeError(f"Manifest root must be a JSON object; got {type(data).__name__}")
 
     missing_top = [k for k in _REQUIRED_MANIFEST_KEYS if k not in data]
     if missing_top:
@@ -302,19 +313,23 @@ def load_factor_metas_from_manifest(
 
     for str_key in ("factor_compute_commit", "factor_evaluation_commit", "generated_at"):
         if not isinstance(data[str_key], str):
-            raise ValueError(
+            raise TypeError(
                 f"Manifest field {str_key!r} must be a str; got {type(data[str_key]).__name__}"
             )
 
     factors_raw = data["factors"]
     if not isinstance(factors_raw, Mapping):
-        raise ValueError(
+        raise TypeError(
             f"Manifest field 'factors' must be an object/mapping; "
             f"got {type(factors_raw).__name__}"
         )
 
     route_filter: frozenset[str] | None = None
     if allowed_routes is not None:
+        if isinstance(allowed_routes, (str, bytes)):
+            raise TypeError(
+                f"allowed_routes must be a collection of route names, not {type(allowed_routes).__name__}"
+            )
         unknown = sorted({r for r in allowed_routes if r not in _ADMITTED_ROUTES})
         if unknown:
             raise ValueError(
@@ -329,7 +344,7 @@ def load_factor_metas_from_manifest(
     for fid_raw, entry in sorted(factors_raw.items(), key=lambda kv: str(kv[0])):
         fid = _require_non_empty_str(fid_raw, "factor_id")
         if not isinstance(entry, Mapping):
-            raise ValueError(
+            raise TypeError(
                 f"Manifest entry for factor {fid!r} must be a mapping; "
                 f"got {type(entry).__name__}"
             )
@@ -360,7 +375,7 @@ def load_factor_metas_from_manifest(
 
         gate6_pass = entry["gate6_pass"]
         if not isinstance(gate6_pass, bool):
-            raise ValueError(
+            raise TypeError(
                 f"Factor {fid!r} has non-bool gate6_pass {gate6_pass!r}"
             )
 
@@ -373,7 +388,9 @@ def load_factor_metas_from_manifest(
         if base_weight_map and fid in base_weight_map:
             base_weight = base_weight_map[fid]
         else:
-            base_weight = 1.0 if route in ("MAIN_POOL", "CONDITIONAL_REGIME") else 0.0
+            base_weight = (
+                1.0 if route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME") else 0.0
+            )
 
         manifest_affinity = entry.get("regime_affinity")
         if regime_affinity_map and fid in regime_affinity_map:
@@ -391,7 +408,7 @@ def load_factor_metas_from_manifest(
 
         raw_targets = entry.get("target_regimes") or ()
         if isinstance(raw_targets, (str, bytes)):
-            raise ValueError(f"Factor {fid!r} target_regimes must be a list/collection")
+            raise TypeError(f"Factor {fid!r} target_regimes must be a list/collection")
         target_regimes = frozenset(str(r).strip().upper() for r in raw_targets if str(r).strip())
 
         cond_icir = entry.get("conditional_icir_by_regime")
@@ -415,6 +432,14 @@ def load_factor_metas_from_manifest(
                 target_regimes=target_regimes,
                 conditional_icir_by_regime=cond_icir,
                 off_regime_floor_ic=off_floor,
+                valid_regime=str(entry.get("valid_regime") or ""),
+                eval_window_days=(
+                    _require_strict_int(
+                        entry["eval_window_days"], f"factors[{fid!r}].eval_window_days"
+                    )
+                    if entry.get("eval_window_days") is not None
+                    else 0
+                ),
             )
         )
 
@@ -422,6 +447,7 @@ def load_factor_metas_from_manifest(
 
 
 __all__ = [
+    "SCHEMA_VERSION_MANIFEST_V1",
     "AdmittedRoute",
     "BinaryGateRule",
     "ContinuousAvoidGateRule",
@@ -431,6 +457,5 @@ __all__ = [
     "RegimeAffinity",
     "RegimeLabel",
     "RegimeState",
-    "SCHEMA_VERSION_MANIFEST_V1",
     "load_factor_metas_from_manifest",
 ]

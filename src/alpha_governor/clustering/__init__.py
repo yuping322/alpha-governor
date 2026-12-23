@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from .._validation import require_float, require_int
 from .residualizer import WardClusterResidualizer, WardResidualizerConfig
 from .stock_cluster import (
     META_HIGH_VOL,
@@ -23,8 +24,8 @@ from .stock_cluster import (
     blend_industry_and_cluster_neutralization,
     compute_adjusted_rand_index,
     ledoit_wolf_shrinkage_dual,
-    residualize_returns_ols,
     neutralize_by_group,
+    residualize_returns_ols,
 )
 
 NeutralizeMode = Literal["none", "ward_cluster", "industry_cluster_blend"]
@@ -63,10 +64,8 @@ def apply_neutralization(
             f"Unsupported neutralize_mode: {neutralize_mode!r}. "
             f"Expected one of {VALID_NEUTRALIZE_MODES}."
         )
-    if min_group_size < 1:
-        raise ValueError(f"min_group_size must be >= 1, got {min_group_size}")
-    if not (0.0 <= cluster_blend <= 1.0):
-        raise ValueError(f"cluster_blend must be in [0, 1], got {cluster_blend}")
+    min_group_size = require_int(min_group_size, "min_group_size", min_value=1)
+    cluster_blend = require_float(cluster_blend, "cluster_blend", min_value=0.0, max_value=1.0)
 
     if raw_frame.empty:
         return raw_frame.copy()
@@ -103,11 +102,11 @@ __all__ = [
     "StockClusterSnapshot",
     "WardClusterResidualizer",
     "WardResidualizerConfig",
-    "apply_neutralization",
     "align_clusters_hungarian",
+    "apply_neutralization",
     "blend_industry_and_cluster_neutralization",
     "compute_adjusted_rand_index",
     "ledoit_wolf_shrinkage_dual",
-    "residualize_returns_ols",
     "neutralize_by_group",
+    "residualize_returns_ols",
 ]

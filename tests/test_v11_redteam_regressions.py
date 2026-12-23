@@ -6,15 +6,20 @@ import pandas as pd
 import pytest
 
 from alpha_governor.clustering import _sanitize_group_map, apply_neutralization
-from alpha_governor.clustering.stock_cluster import UNCLUSTERED_LABEL, neutralize_by_group
-from alpha_governor.contracts import FactorMeta
+from alpha_governor.clustering.stock_cluster import (
+    UNCLUSTERED_LABEL,
+    neutralize_by_group,
+)
+from alpha_governor.contracts import ContinuousAvoidGateRule, FactorMeta
 from alpha_governor.execution.dual_cap_basket import (
     DualCapBasketConfig,
     build_dual_cap_buffered_basket,
     project_dual_group_weight_caps,
 )
-from alpha_governor.contracts import ContinuousAvoidGateRule
-from alpha_governor.governance.governor import UnifiedAlphaGovernor, UnifiedGovernorConfig
+from alpha_governor.governance.governor import (
+    UnifiedAlphaGovernor,
+    UnifiedGovernorConfig,
+)
 
 
 def test_factor_meta_rejects_bare_string_allowed_pools() -> None:

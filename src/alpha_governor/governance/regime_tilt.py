@@ -13,6 +13,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+from .._validation import require_float
 from ..contracts import RegimeLabel, RegimeState
 
 
@@ -41,6 +42,42 @@ class RegimeClassifierConfig:
     exit_confirm_days: int = 3
     min_tilt: float = 0.70
     max_tilt: float = 1.30
+
+    def __post_init__(self) -> None:
+        for fname in (
+            "enter_stress_z",
+            "exit_stress_z",
+            "enter_risk_on_z",
+            "exit_risk_on_z",
+            "enter_risk_off_z",
+            "exit_risk_off_z",
+            "min_tilt",
+            "max_tilt",
+        ):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not np.isfinite(float(val)):
+                raise ValueError(f"{fname} must be a finite number; got {val!r}")
+        for iname in ("enter_confirm_days", "exit_confirm_days"):
+            ival = getattr(self, iname)
+            if isinstance(ival, bool) or not isinstance(ival, int) or ival < 1:
+                raise ValueError(f"{iname} must be an int >= 1; got {ival!r}")
+        if self.enter_stress_z < self.exit_stress_z:
+            raise ValueError(
+                f"enter_stress_z ({self.enter_stress_z}) must be >= exit_stress_z ({self.exit_stress_z})"
+            )
+        if self.enter_risk_on_z < self.exit_risk_on_z:
+            raise ValueError(
+                f"enter_risk_on_z ({self.enter_risk_on_z}) must be >= exit_risk_on_z ({self.exit_risk_on_z})"
+            )
+        if self.enter_risk_off_z > self.exit_risk_off_z:
+            raise ValueError(
+                f"enter_risk_off_z ({self.enter_risk_off_z}) must be <= exit_risk_off_z ({self.exit_risk_off_z})"
+            )
+        if not (0.70 <= self.min_tilt <= self.max_tilt <= 1.30):
+            raise ValueError(
+                f"Tilt bounds must satisfy 0.70 <= min_tilt <= max_tilt <= 1.30; "
+                f"got [{self.min_tilt}, {self.max_tilt}]"
+            )
 
 
 class CausalAShareRegimeClassifier:
@@ -80,6 +117,14 @@ class CausalAShareRegimeClassifier:
         crowding_pct: float | None = None,
     ) -> RegimeState:
         """Update regime state causally for a single trading day and return ``RegimeState``."""
+        for axis_name, axis_val in (
+            ("breadth_z", breadth_z),
+            ("size_spread_z", size_spread_z),
+            ("concentration_z", concentration_z),
+            ("vol_ts_z", vol_ts_z),
+        ):
+            if isinstance(axis_val, bool) or not isinstance(axis_val, (int, float)):
+                raise TypeError(f"{axis_name} must be a real number (not bool); got {axis_val!r}")
         bz = float(np.clip(breadth_z if np.isfinite(breadth_z) else 0.0, -3.0, 3.0))
         sz = float(np.clip(size_spread_z if np.isfinite(size_spread_z) else 0.0, -3.0, 3.0))
         cz = float(np.clip(concentration_z if np.isfinite(concentration_z) else 0.0, -3.0, 3.0))
@@ -164,12 +209,12 @@ class BoundedRegimeTilter:
     """
 
     def __init__(self, min_mult: float = 0.70, max_mult: float = 1.30) -> None:
-        if min_mult <= 0.0:
-            raise ValueError(f"min_mult must be > 0 to forbid hard switches, got {min_mult}")
-        if max_mult < min_mult:
-            raise ValueError(f"max_mult ({max_mult}) must be >= min_mult ({min_mult})")
-        self.min_mult = float(min_mult)
-        self.max_mult = float(max_mult)
+        lo = require_float(min_mult, "min_mult", min_exclusive=0.0)
+        hi = require_float(max_mult, "max_mult", min_exclusive=0.0)
+        if hi < lo:
+            raise ValueError(f"max_mult ({hi}) must be >= min_mult ({lo})")
+        self.min_mult = lo
+        self.max_mult = hi
 
     def compute_multipliers(
         self,
@@ -181,7 +226,11 @@ class BoundedRegimeTilter:
         regime: RegimeState | None = None,
     ) -> dict[str, float]:
         """Return bounded regime-tilted weights that sum to 1.0."""
-        pos_weights = {str(k): float(v) for k, v in base_weights.items() if float(v) > 0.0}
+        pos_weights = {
+            str(k): float(v)
+            for k, v in base_weights.items()
+            if not isinstance(v, bool) and np.isfinite(float(v)) and float(v) > 0.0
+        }
         if not pos_weights:
             return {}
 

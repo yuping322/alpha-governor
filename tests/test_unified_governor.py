@@ -157,7 +157,7 @@ def test_causal_shrunk_ir_parity_crowding_meta_clusters_and_lifecycle() -> None:
     )
     gov = UnifiedAlphaGovernor(metas, cfg)
     t = 500
-    wl, wv, meta_w = gov.compute_causal_weights(t=t, signal_days=signal_days, long_ex_df=long_ex, veto_ex_df=veto_ex)
+    wl, _wv, meta_w = gov.compute_causal_weights(t=t, signal_days=signal_days, long_ex_df=long_ex, veto_ex_df=veto_ex)
     assert meta_w == {}
 
     cutoff = t - (cfg.horizon_days + 1)

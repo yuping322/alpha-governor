@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .._numerics import is_constant_1d
+from .._validation import require_float, require_unique_str_index
 
 
 class ExecutionOverlay1d:
@@ -29,12 +30,12 @@ class ExecutionOverlay1d:
         overlay_weight: float = 0.15,
         veto_bottom_pct: float = 0.10,
     ) -> None:
-        if not (0.0 <= overlay_weight <= 1.0):
-            raise ValueError(f"overlay_weight must be in [0, 1], got {overlay_weight}")
-        if not (0.0 <= veto_bottom_pct < 1.0):
-            raise ValueError(f"veto_bottom_pct must be in [0, 1), got {veto_bottom_pct}")
-        self.overlay_weight: float = float(overlay_weight)
-        self.veto_bottom_pct: float = float(veto_bottom_pct)
+        self.overlay_weight: float = require_float(
+            overlay_weight, "overlay_weight", min_value=0.0, max_value=1.0
+        )
+        self.veto_bottom_pct: float = require_float(
+            veto_bottom_pct, "veto_bottom_pct", min_value=0.0, max_exclusive=1.0
+        )
         self.pending_exits: set[str] = set()
 
     @staticmethod
@@ -47,7 +48,7 @@ class ExecutionOverlay1d:
             return {
                 str(sym)
                 for sym, w in existing_holdings.items()
-                if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+                if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
             }
         return {str(sym) for sym in existing_holdings}
 
@@ -60,9 +61,8 @@ class ExecutionOverlay1d:
         if sf01_scores is None or sf01_scores.empty or self.veto_bottom_pct <= 0.0:
             return set()
 
-        scores = sf01_scores.copy()
-        scores.index = scores.index.astype(str)
-        valid = scores.dropna()
+        scores = require_unique_str_index(sf01_scores, "sf01_scores")
+        valid = scores.astype(float).replace([np.inf, -np.inf], np.nan).dropna()
         if valid.empty:
             return set()
 
@@ -86,8 +86,7 @@ class ExecutionOverlay1d:
         Existing holdings keep their exact ``base_alpha`` scores untouched.
         Vetoed new buy candidates receive ``np.nan`` so the optimizer skips them.
         """
-        adjusted = base_alpha.copy().astype(float)
-        adjusted.index = adjusted.index.astype(str)
+        adjusted = require_unique_str_index(base_alpha, "base_alpha").astype(float)
 
         if sf01_scores is None or sf01_scores.empty:
             return adjusted, set()
@@ -95,9 +94,8 @@ class ExecutionOverlay1d:
         held = self._extract_held_set(existing_holdings)
         vetoed = self.get_vetoed_candidates(sf01_scores, held)
 
-        sf01 = sf01_scores.copy().astype(float)
-        sf01.index = sf01.index.astype(str)
-        valid_sf01 = sf01.dropna()
+        sf01 = require_unique_str_index(sf01_scores, "sf01_scores").astype(float)
+        valid_sf01 = sf01.replace([np.inf, -np.inf], np.nan).dropna()
         if valid_sf01.empty:
             return adjusted, vetoed
 
@@ -145,16 +143,19 @@ class ExecutionOverlay1d:
         current = {
             str(sym): float(w)
             for sym, w in (current_weights or {}).items()
-            if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+            if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
         }
         target = {
             str(sym): float(w)
             for sym, w in (target_weights or {}).items()
-            if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+            if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
         }
 
-        mask = tradable_mask.copy() if tradable_mask is not None else pd.Series(dtype=bool)
-        mask.index = mask.index.astype(str)
+        mask = (
+            require_unique_str_index(tradable_mask, "tradable_mask")
+            if tradable_mask is not None
+            else pd.Series(dtype=bool)
+        )
 
         def _is_tradable(sym: str) -> bool:
             return bool(mask.get(sym, False))
@@ -167,9 +168,8 @@ class ExecutionOverlay1d:
         # Prepare centered SF01 micro-adjustment for new buy candidates.
         sf01_centered: pd.Series = pd.Series(dtype=float)
         if sf01_scores is not None and not sf01_scores.empty:
-            sf01 = sf01_scores.copy().astype(float)
-            sf01.index = sf01.index.astype(str)
-            valid_sf01 = sf01.dropna()
+            sf01 = require_unique_str_index(sf01_scores, "sf01_scores").astype(float)
+            valid_sf01 = sf01.replace([np.inf, -np.inf], np.nan).dropna()
             if not valid_sf01.empty:
                 sf01_centered = (valid_sf01.rank(pct=True, method="average") - 0.5) * 2.0
 
@@ -231,10 +231,13 @@ class ExecutionOverlay1d:
         updated = {
             str(sym): float(w)
             for sym, w in (current_weights or {}).items()
-            if w is not None and math.isfinite(float(w)) and float(w) > 1e-12
+            if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
         }
-        mask = tradable_mask.copy() if tradable_mask is not None else pd.Series(dtype=bool)
-        mask.index = mask.index.astype(str)
+        mask = (
+            require_unique_str_index(tradable_mask, "tradable_mask")
+            if tradable_mask is not None
+            else pd.Series(dtype=bool)
+        )
 
         self.pending_exits.intersection_update(updated.keys())
         executed_exits: list[str] = []

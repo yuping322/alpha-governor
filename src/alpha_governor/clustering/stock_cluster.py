@@ -22,6 +22,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import squareform
 
 from .._numerics import is_constant_1d
+from .._validation import reject_bool_numeric, require_bool, require_float, require_int
 
 UNCLUSTERED_LABEL = "C_UNCLUSTERED"
 META_LOW_VOL = "LOW_VOL_CLUSTER"
@@ -48,6 +49,39 @@ class StockClusterConfig:
     min_jaccard_align: float = 0.30
     hysteresis_confirm_steps: int = 1
     ari_drift_threshold: float = 0.35
+
+    def __post_init__(self) -> None:
+        for iname in (
+            "lookback_days",
+            "n_clusters",
+            "vol_window_days",
+            "min_cluster_size_for_neutralize",
+            "min_cluster_size",
+            "hysteresis_confirm_steps",
+        ):
+            ival = getattr(self, iname)
+            if isinstance(ival, bool) or not isinstance(ival, int) or ival < 1:
+                raise ValueError(f"{iname} must be an int >= 1; got {ival!r}")
+        if self.max_cluster_size is not None:
+            if isinstance(self.max_cluster_size, bool) or not isinstance(self.max_cluster_size, int):
+                raise ValueError(f"max_cluster_size must be an int or None; got {self.max_cluster_size!r}")
+            if self.max_cluster_size < self.min_cluster_size:
+                raise ValueError(
+                    f"max_cluster_size ({self.max_cluster_size}) must be >= "
+                    f"min_cluster_size ({self.min_cluster_size})"
+                )
+        if isinstance(self.winsorize_mad, bool) or not np.isfinite(float(self.winsorize_mad)) or self.winsorize_mad < 0.0:
+            raise ValueError(f"winsorize_mad must be finite and >= 0; got {self.winsorize_mad!r}")
+        if isinstance(self.min_jaccard_align, bool) or not (0.0 <= float(self.min_jaccard_align) <= 1.0):
+            raise ValueError(f"min_jaccard_align must be in [0, 1]; got {self.min_jaccard_align!r}")
+        if isinstance(self.ari_drift_threshold, bool) or not (-1.0 <= float(self.ari_drift_threshold) <= 1.0):
+            raise ValueError(f"ari_drift_threshold must be in [-1, 1]; got {self.ari_drift_threshold!r}")
+        require_float(self.min_coverage_ratio, "min_coverage_ratio", min_exclusive=0.0, max_value=1.0)
+        require_float(self.shrinkage_lambda, "shrinkage_lambda", min_value=0.0, max_value=1.0)
+        if self.linkage_method not in ("ward", "average"):
+            raise ValueError(f"linkage_method must be 'ward' or 'average'; got {self.linkage_method!r}")
+        require_bool(self.remove_market_beta, "remove_market_beta")
+        require_bool(self.use_ledoit_wolf, "use_ledoit_wolf")
 
 
 @dataclass(frozen=True)
@@ -96,6 +130,8 @@ def residualize_returns_ols(
     Applies 4-MAD cross-sectional winsorization before regression to prevent
     limit-up/down or idiosyncratic outliers from distorting OLS betas.
     """
+    winsorize_mad = require_float(winsorize_mad, "winsorize_mad", min_value=0.0)
+    reject_bool_numeric(returns_mat, "returns_mat")
     n_days, n_stocks = returns_mat.shape
     out = returns_mat.copy()
 
@@ -149,6 +185,7 @@ def ledoit_wolf_shrinkage_dual(standardized_mat: np.ndarray) -> tuple[np.ndarray
     Computes optimal shrinkage intensity ``delta* in [0, 1]`` in ``O(T^2 * N)``
     without allocating intermediate ``N x N x T`` tensors.
     """
+    reject_bool_numeric(standardized_mat, "standardized_mat")
     n_days, n_stocks = standardized_mat.shape
     if n_days < 3 or n_stocks < 2:
         return np.eye(n_stocks, dtype=np.float64), 1.0
@@ -227,6 +264,7 @@ def align_clusters_hungarian(
     min_jaccard: float = 0.30,
 ) -> dict[str, str]:
     """Align new cluster IDs to previous cluster IDs via Hungarian max-Jaccard matching."""
+    min_jaccard = require_float(min_jaccard, "min_jaccard", min_value=0.0, max_value=1.0)
     prev_groups: dict[str, set[str]] = {}
     for sym, cid in prev_map.items():
         if cid != UNCLUSTERED_LABEL:
@@ -414,6 +452,9 @@ class DeterministicStockClusterer:
     ) -> StockClusterSnapshot:
         """Fit stock clusters using strictly causal data ``date <= asof_date``."""
         ts = pd.Timestamp(asof_date)
+        reject_bool_numeric(returns_wide, "returns_wide")
+        if market_returns is not None:
+            reject_bool_numeric(market_returns, "market_returns")
         if returns_wide.empty:
             all_syms = sorted({str(s) for s in (eligible_symbols or [])})
             return StockClusterSnapshot(
@@ -426,6 +467,10 @@ class DeterministicStockClusterer:
             )
 
         idx = pd.to_datetime(returns_wide.index)
+        if idx.has_duplicates:
+            raise ValueError("returns_wide contains duplicate date index labels")
+        if returns_wide.columns.astype(str).has_duplicates:
+            raise ValueError("returns_wide contains duplicate symbol columns")
         causal_df = returns_wide.loc[idx <= ts].copy()
         causal_df.index = idx[idx <= ts]
         if not causal_df.index.is_monotonic_increasing:
@@ -496,7 +541,12 @@ class DeterministicStockClusterer:
                 else:
                     mv_lookup = dict(log_circ_mv)
                 mv_arr = np.array(
-                    [float(mv_lookup.get(s, np.nan)) for s in clustered_syms],
+                    [
+                        float(v)
+                        if (v is not None and not isinstance(v, bool) and np.isfinite(float(v)))
+                        else np.nan
+                        for v in (mv_lookup.get(s, np.nan) for s in clustered_syms)
+                    ],
                     dtype=np.float64,
                 )
             mat = residualize_returns_ols(
@@ -691,8 +741,9 @@ def neutralize_by_group(
     if factor_frame.empty:
         return factor_frame.copy()
 
-    if min_group_size < 1:
-        raise ValueError(f"min_group_size must be >= 1, got {min_group_size}")
+    min_group_size = require_int(min_group_size, "min_group_size", min_value=1)
+    if factor_frame.index.astype(str).has_duplicates:
+        raise ValueError("factor_frame contains duplicate symbol labels")
     df = factor_frame.apply(pd.to_numeric, errors="coerce").astype(np.float64)
     syms = df.index.astype(str)
 
@@ -729,8 +780,8 @@ def blend_industry_and_cluster_neutralization(
     min_group_size: int = 3,
 ) -> pd.DataFrame:
     """Blend static industry neutralization with dynamic stock-cluster neutralization."""
-    if not (0.0 <= cluster_blend <= 1.0):
-        raise ValueError(f"cluster_blend must be in [0, 1], got {cluster_blend}")
+    cluster_blend = require_float(cluster_blend, "cluster_blend", min_value=0.0, max_value=1.0)
+    min_group_size = require_int(min_group_size, "min_group_size", min_value=1)
     if factor_frame.empty:
         return factor_frame.copy()
 

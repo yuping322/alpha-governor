@@ -7,12 +7,15 @@ stateful dwell-time hysteresis and emergency data-health isolation for live gove
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from .._validation import require_float, require_int, require_non_empty_str
 
 
 class FactorState(str, Enum):
@@ -37,6 +40,31 @@ class LifecycleConfig:
     shadow_periods: int = 4
     promote_icir_thresh: float = 0.10
     icir_column: str = "ewm_icir"
+
+    def __post_init__(self) -> None:
+        require_int(self.min_active_periods, "min_active_periods", min_value=1)
+        require_int(self.cooldown_periods, "cooldown_periods", min_value=1)
+        require_float(self.demote_icir_thresh, "demote_icir_thresh")
+        require_float(self.recover_icir_thresh, "recover_icir_thresh")
+        require_int(self.retire_cooldown_limit, "retire_cooldown_limit", min_value=1)
+        require_int(self.shadow_periods, "shadow_periods", min_value=1)
+        require_float(self.promote_icir_thresh, "promote_icir_thresh")
+        require_non_empty_str(self.icir_column, "icir_column")
+        if self.demote_icir_thresh > self.recover_icir_thresh:
+            raise ValueError(
+                f"demote_icir_thresh ({self.demote_icir_thresh}) must be <= "
+                f"recover_icir_thresh ({self.recover_icir_thresh})"
+            )
+        if self.demote_icir_thresh > self.promote_icir_thresh:
+            raise ValueError(
+                f"demote_icir_thresh ({self.demote_icir_thresh}) must be <= "
+                f"promote_icir_thresh ({self.promote_icir_thresh})"
+            )
+        if self.retire_cooldown_limit < self.cooldown_periods:
+            raise ValueError(
+                f"retire_cooldown_limit ({self.retire_cooldown_limit}) must be >= "
+                f"cooldown_periods ({self.cooldown_periods})"
+            )
 
 
 class LifecycleManager:
@@ -77,6 +105,7 @@ class LifecycleManager:
         initial_state: FactorState = FactorState.CANDIDATE,
     ) -> None:
         """Register a factor group with an initial lifecycle state."""
+        require_non_empty_str(group, "group")
         state = FactorState(initial_state)
         self.states[group] = state
         self.periods_in_state[group] = 0
@@ -98,16 +127,25 @@ class LifecycleManager:
         if isinstance(row, pd.DataFrame):
             row = row.iloc[-1]
 
+        def _coerce_finite(raw_v: Any) -> float | None:
+            if raw_v is None or isinstance(raw_v, (bool, np.bool_)):
+                return None
+            try:
+                fv = float(raw_v)
+            except (TypeError, ValueError):
+                return None
+            return fv if np.isfinite(fv) else None
+
         primary = self.config.icir_column
         if primary in row.index:
-            val = float(row[primary])
-            if np.isfinite(val):
+            val = _coerce_finite(row[primary])
+            if val is not None:
                 return val
 
         for fallback in ("icir", "ewm_icir"):
             if fallback != primary and fallback in row.index:
-                val = float(row[fallback])
-                if np.isfinite(val):
+                val = _coerce_finite(row[fallback])
+                if val is not None:
                     return val
 
         return float("nan")
@@ -180,8 +218,8 @@ class LifecycleManager:
         observed_groups: set[str] = set(self.states.keys())
         if metrics_df is not None and not metrics_df.empty:
             observed_groups.update(str(idx) for idx in metrics_df.index)
-        if isinstance(data_health_ok, dict):
-            observed_groups.update(str(k) for k in data_health_ok.keys())
+        if isinstance(data_health_ok, Mapping):
+            observed_groups.update(str(k) for k in data_health_ok)
 
         for group in sorted(observed_groups):
             if group not in self.states:

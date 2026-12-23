@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from .._validation import reject_bool_numeric, require_float
+
 
 @dataclass(frozen=True)
 class PortfolioBetaAudit:
@@ -37,8 +39,29 @@ def audit_portfolio_beta_exposure(
     periods_per_year: float = 252.0,
 ) -> PortfolioBetaAudit:
     """Audit portfolio returns for hidden bull-market beta tailwinds (Fix #17)."""
-    pr = np.asarray(port_returns, dtype=np.float64)
-    br = np.asarray(bench_returns, dtype=np.float64)
+    max_beta = require_float(max_beta, "max_beta")
+    max_down_beta = require_float(max_down_beta, "max_down_beta")
+    min_jensen_alpha = require_float(min_jensen_alpha, "min_jensen_alpha")
+    min_calmar = require_float(min_calmar, "min_calmar")
+    periods_per_year = require_float(periods_per_year, "periods_per_year", min_exclusive=0.0)
+    reject_bool_numeric(port_returns, "port_returns")
+    reject_bool_numeric(bench_returns, "bench_returns")
+
+    if isinstance(port_returns, pd.Series) and isinstance(bench_returns, pd.Series):
+        if port_returns.index.has_duplicates:
+            raise ValueError("port_returns index must not contain duplicate labels.")
+        if bench_returns.index.has_duplicates:
+            raise ValueError("bench_returns index must not contain duplicate labels.")
+        common_idx = port_returns.index.intersection(bench_returns.index).sort_values()
+        pr = port_returns.reindex(common_idx).to_numpy(dtype=np.float64)
+        br = bench_returns.reindex(common_idx).to_numpy(dtype=np.float64)
+    else:
+        pr = np.asarray(port_returns, dtype=np.float64)
+        br = np.asarray(bench_returns, dtype=np.float64)
+        if pr.shape != br.shape:
+            raise ValueError(
+                f"port_returns shape {pr.shape} does not match bench_returns shape {br.shape}"
+            )
     mask = np.isfinite(pr) & np.isfinite(br)
     pr, br = pr[mask], br[mask]
     n = len(pr)

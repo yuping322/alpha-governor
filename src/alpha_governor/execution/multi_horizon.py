@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from .._validation import require_bool, require_float, require_int
 from .dual_cap_basket import (
     DEFAULT_INDUSTRY_LABEL,
     DualCapBasketConfig,
@@ -41,13 +42,26 @@ class SleeveExecutionConfig:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("Sleeve name must be a non-empty string.")
-        if self.horizon_days < 1:
-            raise ValueError(f"horizon_days must be >= 1, got {self.horizon_days}")
-        if self.n_tranches < 1:
-            raise ValueError(f"n_tranches must be >= 1, got {self.n_tranches}")
-        if self.sell_buffer_pct_override is not None and not (0.0 <= self.sell_buffer_pct_override <= 1.0):
+        if isinstance(self.horizon_days, bool) or not isinstance(self.horizon_days, int) or self.horizon_days < 1:
+            raise ValueError(f"horizon_days must be an int >= 1, got {self.horizon_days!r}")
+        if isinstance(self.n_tranches, bool) or not isinstance(self.n_tranches, int) or self.n_tranches < 1:
+            raise ValueError(f"n_tranches must be an int >= 1, got {self.n_tranches!r}")
+        if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 1:
+            raise ValueError(f"top_k must be an int >= 1, got {self.top_k!r}")
+        if (
+            isinstance(self.factor_half_life_days, bool)
+            or not math.isfinite(float(self.factor_half_life_days))
+            or float(self.factor_half_life_days) <= 0.0
+        ):
             raise ValueError(
-                f"sell_buffer_pct_override must be in [0, 1] or None, got {self.sell_buffer_pct_override}"
+                f"factor_half_life_days must be finite and > 0, got {self.factor_half_life_days!r}"
+            )
+        if self.sell_buffer_pct_override is not None:
+            require_float(
+                self.sell_buffer_pct_override,
+                "sell_buffer_pct_override",
+                min_value=0.0,
+                max_value=1.0,
             )
         self.to_basket_config()
 
@@ -93,8 +107,7 @@ class DualHorizonStaggeredExecutor:
             if cfg.name in seen_names:
                 raise ValueError(f"Duplicate sleeve name: {cfg.name!r}")
             seen_names.add(cfg.name)
-            if not math.isfinite(float(w)) or float(w) < 0.0:
-                raise ValueError(f"Sleeve weight for {cfg.name!r} must be finite and >= 0, got {w}")
+            require_float(w, f"sleeve weight for {cfg.name!r}", min_value=0.0)
 
         total_w = sum(float(w) for _, w in sleeves)
         if total_w <= 0.0:
@@ -143,6 +156,10 @@ class DualHorizonStaggeredExecutor:
         net_target_execution: bool = True,
         min_trade_threshold: float = 0.0,
     ) -> dict[str, float]:
+        require_int(day_index, "day_index", min_value=0)
+        require_bool(reconcile_overlay, "reconcile_overlay")
+        require_bool(net_target_execution, "net_target_execution")
+        min_trade_threshold = require_float(min_trade_threshold, "min_trade_threshold", min_value=0.0)
         blended: dict[str, float] = {}
         rebalanced_any = False
 
@@ -304,16 +321,21 @@ def compute_account_net_trades(
     min_trade_threshold: float = 0.0,
 ) -> dict[str, float]:
     """Compute account-level net weight deltas across all staggered tranches."""
+    thresh = max(1e-12, require_float(min_trade_threshold, "min_trade_threshold", min_value=0.0))
     trades: dict[str, float] = {}
     for sym in sorted(set(current_weights.keys()) | set(target_weights.keys())):
-        delta = float(target_weights.get(sym, 0.0)) - float(current_weights.get(sym, 0.0))
-        if abs(delta) > max(1e-12, float(min_trade_threshold)):
+        raw_t = target_weights.get(sym, 0.0)
+        raw_c = current_weights.get(sym, 0.0)
+        t_val = float(raw_t) if (not isinstance(raw_t, bool) and math.isfinite(float(raw_t))) else 0.0
+        c_val = float(raw_c) if (not isinstance(raw_c, bool) and math.isfinite(float(raw_c))) else 0.0
+        delta = t_val - c_val
+        if abs(delta) > thresh:
             trades[sym] = delta
     return trades
 
 __all__ = [
     "DualHorizonStaggeredExecutor",
-    "compute_account_net_trades",
     "SleeveExecutionConfig",
     "build_static_hybrid_executor",
+    "compute_account_net_trades",
 ]

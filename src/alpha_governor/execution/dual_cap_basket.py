@@ -10,6 +10,13 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from .._validation import (
+    reject_bool_numeric,
+    require_bool,
+    require_float,
+    require_int,
+    require_unique_str_index,
+)
 from ..clustering.stock_cluster import UNCLUSTERED_LABEL
 from .overlay import ExecutionOverlay1d
 
@@ -25,6 +32,8 @@ def half_life_sell_buffer_pct(factor_half_life_days: float) -> float:
     - Medium signals (``15d <= half_life < 35d``): ``0.25`` (retain inside Top-25%).
     - Slow signals (``half_life >= 35d``): ``0.40`` (retain inside Top-40%).
     """
+    if isinstance(factor_half_life_days, bool):
+        raise TypeError(f"factor_half_life_days must be a real number (not bool); got {factor_half_life_days!r}")
     hl = float(factor_half_life_days)
     if not math.isfinite(hl) or hl < 15.0:
         return 0.0
@@ -50,29 +59,24 @@ class DualCapBasketConfig:
     default_industry: str = DEFAULT_INDUSTRY_LABEL
 
     def __post_init__(self) -> None:
-        if self.top_k < 0:
-            raise ValueError(f"top_k must be >= 0, got {self.top_k}")
-        if not (0.0 <= self.sell_buffer_pct <= 1.0):
-            raise ValueError(f"sell_buffer_pct must be in [0, 1], got {self.sell_buffer_pct}")
-        for name, val in (
-            ("industry_cap", self.industry_cap),
-            ("cluster_cap", self.cluster_cap),
-            ("unclustered_cap", self.unclustered_cap),
-            ("max_single_weight", self.max_single_weight),
-        ):
-            if not (0.0 < val <= 1.0):
-                raise ValueError(f"{name} must be in (0, 1], got {val}")
-        if self.max_rebalance_turnover is not None and not (0.0 <= self.max_rebalance_turnover <= 1.0):
-            raise ValueError(
-                f"max_rebalance_turnover must be in [0, 1] or None, got {self.max_rebalance_turnover}"
+        require_int(self.top_k, "top_k", min_value=0)
+        require_float(self.sell_buffer_pct, "sell_buffer_pct", min_value=0.0, max_value=1.0)
+        for name in ("industry_cap", "cluster_cap", "unclustered_cap", "max_single_weight"):
+            require_float(getattr(self, name), name, min_exclusive=0.0, max_value=1.0)
+        if self.max_rebalance_turnover is not None:
+            require_float(
+                self.max_rebalance_turnover,
+                "max_rebalance_turnover",
+                min_value=0.0,
+                max_value=1.0,
             )
         if self.weighting_mode not in _VALID_WEIGHTING_MODES:
             raise ValueError(
                 f"Unsupported weighting_mode: {self.weighting_mode!r}. "
                 f"Expected one of {sorted(_VALID_WEIGHTING_MODES)}."
             )
-        if not math.isfinite(self.score_tilt) or self.score_tilt < 0.0:
-            raise ValueError(f"score_tilt must be finite and >= 0, got {self.score_tilt}")
+        require_float(self.score_tilt, "score_tilt", min_value=0.0)
+        require_bool(self.enforce_weight_caps, "enforce_weight_caps")
 
 
 def _sanitize_holdings(holdings: Mapping[str, float] | None) -> dict[str, float]:
@@ -81,7 +85,7 @@ def _sanitize_holdings(holdings: Mapping[str, float] | None) -> dict[str, float]
         return {}
     clean: dict[str, float] = {}
     for sym, w in holdings.items():
-        if w is None:
+        if w is None or isinstance(w, bool):
             continue
         fw = float(w)
         if math.isfinite(fw) and fw > 1e-12:
@@ -119,6 +123,13 @@ def project_dual_group_weight_caps(
     n_iters: int = 50,
 ) -> np.ndarray:
     """Iteratively project non-negative weights onto single-stock, industry, and cluster caps."""
+    max_single_weight = require_float(max_single_weight, "max_single_weight", min_exclusive=0.0, max_value=1.0)
+    industry_cap = require_float(industry_cap, "industry_cap", min_exclusive=0.0, max_value=1.0)
+    cluster_cap = require_float(cluster_cap, "cluster_cap", min_exclusive=0.0, max_value=1.0)
+    unclustered_cap = require_float(unclustered_cap, "unclustered_cap", min_exclusive=0.0, max_value=1.0)
+    n_iters = require_int(n_iters, "n_iters", min_value=1)
+    if len({str(s) for s in selected}) != len(selected):
+        raise ValueError("selected contains duplicate symbol labels")
     n = len(selected)
     arr = np.asarray(raw_w, dtype=np.float64).ravel()
     if n == 0:
@@ -265,8 +276,12 @@ def build_dual_cap_buffered_basket(
     current = _sanitize_holdings(prev_holdings)
     held_set = set(current.keys())
 
-    base_scores = scores.copy().astype(float)
-    base_scores.index = base_scores.index.astype(str)
+    reject_bool_numeric(scores, "scores")
+    if short_pv_scores is not None:
+        reject_bool_numeric(short_pv_scores, "short_pv_scores")
+    if total_mv_rmb is not None:
+        reject_bool_numeric(total_mv_rmb, "total_mv_rmb")
+    base_scores = require_unique_str_index(scores, "scores").astype(float)
 
     if overlay is not None and short_pv_scores is not None:
         adj_scores, vetoed_buys = overlay.adjust_buy_scores(
@@ -286,12 +301,16 @@ def build_dual_cap_buffered_basket(
     if n_univ == 0 or c.top_k <= 0:
         if not current or (tradable_mask is None and limit_dn_mask is None):
             return {}
-        tr_empty = tradable_mask.copy() if tradable_mask is not None else None
-        if tr_empty is not None:
-            tr_empty.index = tr_empty.index.astype(str)
-        ld_empty = limit_dn_mask.copy() if limit_dn_mask is not None else None
-        if ld_empty is not None:
-            ld_empty.index = ld_empty.index.astype(str)
+        tr_empty = (
+            require_unique_str_index(tradable_mask, "tradable_mask")
+            if tradable_mask is not None
+            else None
+        )
+        ld_empty = (
+            require_unique_str_index(limit_dn_mask, "limit_dn_mask")
+            if limit_dn_mask is not None
+            else None
+        )
         forced_only = {
             sym: w
             for sym, w in current.items()
@@ -312,18 +331,26 @@ def build_dual_cap_buffered_basket(
     max_per_clu = max(1, int(np.floor(eff_k * c.cluster_cap + 1e-9))) if (enforce_cluster and c.cluster_cap < 1.0) else eff_k
     max_unclustered = max(1, int(np.floor(eff_k * c.unclustered_cap + 1e-9))) if (enforce_cluster and c.unclustered_cap < 1.0) else eff_k
 
-    tr_mask = tradable_mask.copy() if tradable_mask is not None else None
-    if tr_mask is not None:
-        tr_mask.index = tr_mask.index.astype(str)
-    lu_mask = limit_up_mask.copy() if limit_up_mask is not None else None
-    if lu_mask is not None:
-        lu_mask.index = lu_mask.index.astype(str)
-    ld_mask = limit_dn_mask.copy() if limit_dn_mask is not None else None
-    if ld_mask is not None:
-        ld_mask.index = ld_mask.index.astype(str)
-    mv_series = total_mv_rmb.copy() if total_mv_rmb is not None else None
-    if mv_series is not None:
-        mv_series.index = mv_series.index.astype(str)
+    tr_mask = (
+        require_unique_str_index(tradable_mask, "tradable_mask")
+        if tradable_mask is not None
+        else None
+    )
+    lu_mask = (
+        require_unique_str_index(limit_up_mask, "limit_up_mask")
+        if limit_up_mask is not None
+        else None
+    )
+    ld_mask = (
+        require_unique_str_index(limit_dn_mask, "limit_dn_mask")
+        if limit_dn_mask is not None
+        else None
+    )
+    mv_series = (
+        require_unique_str_index(total_mv_rmb, "total_mv_rmb")
+        if total_mv_rmb is not None
+        else None
+    )
 
     selected: list[str] = []
     sel_set: set[str] = set()
@@ -356,7 +383,7 @@ def build_dual_cap_buffered_basket(
 
     forced: list[str] = []
     kept: list[tuple[int, str]] = []
-    buf_cut = max(eff_k, int(round(n_univ * c.sell_buffer_pct))) if c.sell_buffer_pct > 0.0 else 0
+    buf_cut = max(eff_k, round(n_univ * c.sell_buffer_pct)) if c.sell_buffer_pct > 0.0 else 0
 
     for sym in sorted(held_set):
         is_tradable = _flag(tr_mask, sym, default=True)
