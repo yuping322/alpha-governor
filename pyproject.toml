@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alpha-governor"
-version = "11.1.0"
+version = "11.2.0"
 description = "Zero-random-seed dynamic stock clustering, factor governance, crowding/lifecycle controls, and dual-cap multi-horizon execution."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -1,5 +1,11 @@
 """Unified Alpha-Governor v11.0 governance, weighting, crowding, lifecycle, and regime tilting."""
 
+from .conditional_regime import (
+    ConditionalGateCheck,
+    ConditionalRegimeConfig,
+    ConditionalRegimeResult,
+    evaluate_conditional_regime,
+)
 from .crowding import (
     CrowdingConfig,
     compute_causal_crowding_percentile,
@@ -41,6 +47,9 @@ __all__ = [
     "BoundedRegimeTilter",
     "CausalAShareRegimeClassifier",
     "ClusterWeightResult",
+    "ConditionalGateCheck",
+    "ConditionalRegimeConfig",
+    "ConditionalRegimeResult",
     "CrowdingConfig",
     "EndogenousWeightConfig",
     "FactorMetaProtocol",
@@ -61,6 +70,7 @@ __all__ = [
     "compute_cross_sectional_crowding_raw",
     "compute_endogenous_weights",
     "compute_shrunk_ir",
+    "evaluate_conditional_regime",
     "project_capped_weights",
     "resolve_family_map",
     "shrunk_ir_weights",

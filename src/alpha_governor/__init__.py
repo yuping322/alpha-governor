@@ -13,11 +13,14 @@ from .clustering import (
     apply_neutralization,
 )
 from .contracts import (
+    ALLOWED_MANIFEST_SCHEMAS,
     SCHEMA_VERSION_MANIFEST_V1,
+    SCHEMA_VERSION_MANIFEST_V1_1,
     BinaryGateRule,
     ContinuousAvoidGateRule,
     FactorMeta,
     RegimeState,
+    compute_manifest_sha256,
     load_factor_metas_from_manifest,
 )
 from .execution import (
@@ -31,6 +34,10 @@ from .execution import (
 )
 from .governance import (
     BoundedRegimeTilter,
+    ClusterWeightResult,
+    ConditionalGateCheck,
+    ConditionalRegimeConfig,
+    ConditionalRegimeResult,
     CrowdingConfig,
     FactorState,
     LifecycleConfig,
@@ -38,17 +45,26 @@ from .governance import (
     UnifiedAlphaGovernor,
     UnifiedGovernorConfig,
     bounded_rank_percentile,
+    cluster_capped_weights,
+    evaluate_conditional_regime,
+    shrunk_ir_weights,
 )
 
-__version__ = "11.0.0"
+__version__ = "11.2.0"
 
 __all__ = [
+    "ALLOWED_MANIFEST_SCHEMAS",
     "META_HIGH_VOL",
     "META_LOW_VOL",
     "SCHEMA_VERSION_MANIFEST_V1",
+    "SCHEMA_VERSION_MANIFEST_V1_1",
     "UNCLUSTERED_LABEL",
     "BinaryGateRule",
     "BoundedRegimeTilter",
+    "ClusterWeightResult",
+    "ConditionalGateCheck",
+    "ConditionalRegimeConfig",
+    "ConditionalRegimeResult",
     "ContinuousAvoidGateRule",
     "CrowdingConfig",
     "DeterministicStockClusterer",
@@ -74,6 +90,10 @@ __all__ = [
     "bounded_rank_percentile",
     "build_dual_cap_buffered_basket",
     "build_static_hybrid_executor",
+    "cluster_capped_weights",
+    "compute_manifest_sha256",
+    "evaluate_conditional_regime",
     "half_life_sell_buffer_pct",
     "load_factor_metas_from_manifest",
+    "shrunk_ir_weights",
 ]

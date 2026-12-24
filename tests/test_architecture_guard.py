@@ -133,3 +133,52 @@ def test_pyproject_has_no_hard_factor_evaluation_dependency() -> None:
     deps = [d.lower().replace("_", "-") for d in data.get("project", {}).get("dependencies", [])]
     bad = [d for d in deps if "factor-evaluation" in d or "quant-core" in d or d.startswith("pytest")]
     assert not bad, f"Disallowed runtime dependencies in pyproject.toml: {bad}"
+
+
+FORBIDDEN_EVAL_AND_EXPORT_SYMBOLS = (
+    "audit_factor_admission",
+    "audit_factor_batch",
+    "audit_factor_stream",
+    "export_admitted_factors_manifest",
+)
+
+
+def test_no_factor_evaluation_or_manifest_export_symbols_in_src() -> None:
+    """Boundary redline: alpha-governor must not evaluate factors or export manifests."""
+    offenders: list[str] = []
+    for path in _iter_py_files(SRC_PKG):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(REPO_ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in FORBIDDEN_EVAL_AND_EXPORT_SYMBOLS:
+                    offenders.append(f"{rel}:{node.lineno}: def {node.name}")
+            elif isinstance(node, ast.Name) and node.id in FORBIDDEN_EVAL_AND_EXPORT_SYMBOLS:
+                offenders.append(f"{rel}:{node.lineno}: ref {node.id}")
+    assert not offenders, "Factor evaluation/manifest export symbols in alpha-governor:\n" + "\n".join(offenders)
+
+
+def test_no_production_factor_manifests_in_configs() -> None:
+    """Boundary redline: production factor manifests belong to factor-evaluation, not configs/."""
+    configs_dir = REPO_ROOT / "configs"
+    if not configs_dir.exists():
+        return
+    manifest_files = sorted(
+        str(p.relative_to(REPO_ROOT))
+        for p in configs_dir.rglob("*.json")
+        if "manifest" in p.name.lower()
+    )
+    assert not manifest_files, f"Production manifest JSON files found in configs/: {manifest_files}"
+
+
+def test_governance_weighting_ssot_exported() -> None:
+    """Boundary redline: shrunk_ir_weights and cluster_capped_weights live in alpha-governor."""
+    import alpha_governor as ag
+    from alpha_governor import governance as ag_gov
+    from alpha_governor.governance import weights as ag_weights
+
+    for sym in ("shrunk_ir_weights", "cluster_capped_weights", "ClusterWeightResult"):
+        assert sym in ag.__all__, f"{sym} missing from alpha_governor.__all__"
+        assert sym in ag_gov.__all__, f"{sym} missing from alpha_governor.governance.__all__"
+        assert sym in ag_weights.__all__, f"{sym} missing from alpha_governor.governance.weights.__all__"
+        assert getattr(ag, sym) is getattr(ag_weights, sym)

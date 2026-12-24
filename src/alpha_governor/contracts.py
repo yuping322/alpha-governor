@@ -5,6 +5,7 @@ Zero hard dependency on external evaluation packages (stdlib only).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Collection, Mapping
@@ -13,6 +14,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 SCHEMA_VERSION_MANIFEST_V1 = "factor_manifest/1.0"
+SCHEMA_VERSION_MANIFEST_V1_1 = "factor_manifest/1.1"
+ALLOWED_MANIFEST_SCHEMAS: tuple[str, ...] = (
+    SCHEMA_VERSION_MANIFEST_V1,
+    SCHEMA_VERSION_MANIFEST_V1_1,
+)
 
 AdmittedRoute = Literal[
     "MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED", "CONDITIONAL_REGIME"
@@ -265,6 +271,30 @@ class ContinuousAvoidGateRule:
             )
 
 
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed in manifest: {token!r}")
+
+
+def compute_manifest_sha256(manifest: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 digest of a ``factor_manifest`` payload.
+
+    Excludes ``manifest_sha256`` itself and matches
+    ``factor_evaluation.admission.compute_manifest_sha256`` byte-for-byte.
+    """
+    if not isinstance(manifest, Mapping):
+        raise TypeError(f"manifest must be a Mapping; got {type(manifest).__name__}")
+    payload = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def load_factor_metas_from_manifest(
     path_or_dict: str | Path | Mapping[str, Any],
     pool_id: str | None = None,
@@ -278,6 +308,8 @@ def load_factor_metas_from_manifest(
     default_neutralize_mode: NeutralizeMode = "industry_cluster_blend",
     allowed_routes: Collection[AdmittedRoute] | None = None,
     require_gate6_pass: bool = False,
+    verify_sha256: bool = True,
+    require_sha256: bool = False,
 ) -> list[FactorMeta]:
     """Parse and strictly validate a ``factor_manifest/1.0`` artifact into ``FactorMeta`` objects."""
     _require_regime_affinity(default_regime_affinity, "default_regime_affinity")
@@ -285,10 +317,14 @@ def load_factor_metas_from_manifest(
         _require_non_empty_str(pool_id, "pool_id")
     if not isinstance(require_gate6_pass, bool):
         raise TypeError(f"require_gate6_pass must be a bool; got {require_gate6_pass!r}")
+    if not isinstance(verify_sha256, bool):
+        raise TypeError(f"verify_sha256 must be a bool; got {verify_sha256!r}")
+    if not isinstance(require_sha256, bool):
+        raise TypeError(f"require_sha256 must be a bool; got {require_sha256!r}")
 
     if isinstance(path_or_dict, (str, Path)):
         raw_text = Path(path_or_dict).read_text(encoding="utf-8")
-        data = json.loads(raw_text)
+        data = json.loads(raw_text, parse_constant=_reject_json_constant)
     elif isinstance(path_or_dict, Mapping):
         data = dict(path_or_dict)
     else:
@@ -305,11 +341,22 @@ def load_factor_metas_from_manifest(
         raise ValueError(f"Manifest missing required top-level keys: {missing_top}")
 
     schema_ver = data["schema_version"]
-    if schema_ver != SCHEMA_VERSION_MANIFEST_V1:
+    if not isinstance(schema_ver, str) or schema_ver not in ALLOWED_MANIFEST_SCHEMAS:
         raise ValueError(
             f"Unsupported schema_version {schema_ver!r}; "
-            f"expected {SCHEMA_VERSION_MANIFEST_V1!r}"
+            f"expected one of {ALLOWED_MANIFEST_SCHEMAS}"
         )
+
+    if verify_sha256:
+        if "manifest_sha256" in data:
+            digest = data["manifest_sha256"]
+            expected = compute_manifest_sha256(data)
+            if not isinstance(digest, str) or not digest.strip() or digest != expected:
+                raise ValueError(
+                    f"manifest_sha256 tamper mismatch: got {digest!r}, expected {expected!r}"
+                )
+        elif require_sha256:
+            raise ValueError("Manifest missing required 'manifest_sha256' digest")
 
     for str_key in ("factor_compute_commit", "factor_evaluation_commit", "generated_at"):
         if not isinstance(data[str_key], str):
@@ -447,7 +494,9 @@ def load_factor_metas_from_manifest(
 
 
 __all__ = [
+    "ALLOWED_MANIFEST_SCHEMAS",
     "SCHEMA_VERSION_MANIFEST_V1",
+    "SCHEMA_VERSION_MANIFEST_V1_1",
     "AdmittedRoute",
     "BinaryGateRule",
     "ContinuousAvoidGateRule",
@@ -457,5 +506,6 @@ __all__ = [
     "RegimeAffinity",
     "RegimeLabel",
     "RegimeState",
+    "compute_manifest_sha256",
     "load_factor_metas_from_manifest",
 ]
