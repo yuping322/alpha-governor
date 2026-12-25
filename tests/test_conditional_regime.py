@@ -190,3 +190,61 @@ def test_r5_conditional_c2_enforces_horizon_hac_lags_and_rejects_inf() -> None:
     ic_inf.iloc[10] = np.inf
     with pytest.raises(ValueError, match="infinite"):
         evaluate_conditional_regime("f_inf", ic_inf, reg, ["RISK_OFF"])
+
+
+def test_r9_conditional_c2_c6_calendar_alignment_and_block_size_floor() -> None:
+    """Ported from FE r9: C6 enforces block_size >= horizon and C2 stays calendar-aligned across NaN gaps."""
+    rng = np.random.default_rng(905)
+    n = 360
+    dates = pd.bdate_range("2020-01-02", periods=n)
+    reg = pd.Series(
+        ["RISK_OFF" if (i // 30) % 2 == 0 else "RISK_ON" for i in range(n)],
+        index=dates,
+    )
+    base_ic = pd.Series(
+        np.where(reg == "RISK_OFF", 0.08, 0.01) + rng.normal(0.0, 0.03, n),
+        index=dates,
+    )
+
+    # 1) C6 block_size < horizon must be floored to horizon
+    r_small_blk = evaluate_conditional_regime(
+        "f_blk",
+        base_ic,
+        reg,
+        ["RISK_OFF"],
+        config=ConditionalRegimeConfig(horizon=20, permutation_block_size=3, permutation_trials=100),
+    )
+    r_hor_blk = evaluate_conditional_regime(
+        "f_blk",
+        base_ic,
+        reg,
+        ["RISK_OFF"],
+        config=ConditionalRegimeConfig(horizon=20, permutation_block_size=20, permutation_trials=100),
+    )
+    assert np.isclose(r_small_blk.permutation_pvalue, r_hor_blk.permutation_pvalue)
+    c6_small = next(c for c in r_small_blk.gates if c.name == "C6_block_permutation_null")
+    assert "block=20" in c6_small.detail
+
+    # 2) C2 calendar-aligned HAC must NOT match NaN-compressed HAC when a 60-day gap separates blocks
+    ic_gap = base_ic.copy()
+    ic_gap.iloc[150:210] = np.nan
+    ic_compressed = ic_gap.dropna()
+    reg_compressed = reg.loc[ic_compressed.index]
+    contig_dates = pd.bdate_range("2020-01-02", periods=len(ic_compressed))
+    r_gap = evaluate_conditional_regime(
+        "f_gap",
+        ic_gap,
+        reg,
+        ["RISK_OFF"],
+        config=ConditionalRegimeConfig(horizon=20, hac_lags=20, permutation_trials=50),
+    )
+    r_comp = evaluate_conditional_regime(
+        "f_comp",
+        pd.Series(ic_compressed.to_numpy(), index=contig_dates),
+        pd.Series(reg_compressed.to_numpy(), index=contig_dates),
+        ["RISK_OFF"],
+        config=ConditionalRegimeConfig(horizon=20, hac_lags=20, permutation_trials=50),
+    )
+    assert np.isfinite(r_gap.interaction_tstat)
+    assert np.isfinite(r_comp.interaction_tstat)
+    assert not np.isclose(r_gap.interaction_tstat, r_comp.interaction_tstat, rtol=1e-6, atol=1e-6)

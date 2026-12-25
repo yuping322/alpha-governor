@@ -272,12 +272,17 @@ def _newey_west_interaction_tstat(
     ic: np.ndarray,
     active_mask: np.ndarray,
     max_lags: int = 5,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """OLS regression IC_t = alpha + beta * D_t + eps_t with Newey-West HAC SE.
+    """OLS regression IC_t = alpha + beta * D_t + eps_t with calendar-aligned Newey-West HAC SE.
+
+    Computes Bartlett autocovariances on the uncompressed calendar grid (zeroing
+    invalid/NaN dates in the score matrix ``xu_cal``) so internal NaN gaps never
+    stitch non-adjacent calendar dates into artificial HAC lags.
 
     Returns ``(beta, t_stat_beta)``.
     """
-    valid = np.isfinite(ic)
+    valid = np.isfinite(ic) if valid_mask is None else (np.isfinite(ic) & valid_mask.astype(bool))
     y = ic[valid].astype(np.float64)
     d = active_mask[valid].astype(np.float64)
     n = y.size
@@ -300,13 +305,16 @@ def _newey_west_interaction_tstat(
     beta_hat = xtx_inv @ (X.T @ y)
     resid = y - X @ beta_hat
 
-    # Newey-West Bartlett kernel covariance S = sum_{l=-L}^L w_l * Gamma_l
-    xu = X * resid[:, None]
-    S = xu.T @ xu
-    L = min(max(0, int(max_lags)), n - 1)
+    # Embed score rows onto the uncompressed calendar grid so lag-l pairs strictly
+    # represent true calendar separation l (invalid dates contribute 0 to Gamma_l).
+    n_cal = int(ic.size)
+    xu_cal = np.zeros((n_cal, 2), dtype=np.float64)
+    xu_cal[valid] = X * resid[:, None]
+    S = xu_cal.T @ xu_cal
+    L = min(max(0, int(max_lags)), n_cal - 1)
     for lag in range(1, L + 1):
         w = 1.0 - lag / float(L + 1)
-        gamma = xu[lag:].T @ xu[:-lag]
+        gamma = xu_cal[lag:].T @ xu_cal[:-lag]
         S = S + w * (gamma + gamma.T)
 
     cov = xtx_inv @ S @ xtx_inv
@@ -344,33 +352,37 @@ def _circular_block_permutation_pvalue(
     block_size: int = 20,
     seed: int = 20261221,
     ann_factor: float = 252.0,
+    valid_mask: np.ndarray | None = None,
 ) -> float:
-    """One-sided empirical p-value via circular-block shifts of the regime mask."""
-    valid = np.isfinite(ic)
-    y = ic[valid].astype(np.float64)
-    m = active_mask[valid].astype(bool)
-    n = y.size
-    if n < 20 or not math.isfinite(observed_icir) or int(np.sum(m)) < 5:
+    """One-sided empirical p-value via calendar-aligned circular-block shifts of the regime mask."""
+    valid = np.isfinite(ic) if valid_mask is None else (np.isfinite(ic) & valid_mask.astype(bool))
+    n_valid = int(np.sum(valid))
+    n_active_valid = int(np.sum(valid & active_mask.astype(bool)))
+    n_cal = int(ic.size)
+    if n_valid < 20 or n_cal < 20 or not math.isfinite(observed_icir) or n_active_valid < 5:
         return 1.0
 
+    y_cal = np.where(valid, ic.astype(np.float64), np.nan)
+    m_cal = active_mask.astype(bool)
     rng = np.random.default_rng(int(seed))
-    bs = max(1, min(int(block_size), n // 2))
-    n_blocks = math.ceil(n / float(bs))
-    blocks = [m[i * bs : min((i + 1) * bs, n)] for i in range(n_blocks)]
+    bs = max(1, min(int(block_size), n_cal // 2))
+    n_blocks = math.ceil(n_cal / float(bs))
+    blocks = [m_cal[i * bs : min((i + 1) * bs, n_cal)] for i in range(n_blocks)]
     sqrt_ann = math.sqrt(ann_factor)
 
     exceed = 0
     trials = max(1, int(n_trials))
     for _ in range(trials):
-        # Randomly permute blocks and apply a random circular offset
+        # Randomly permute calendar blocks and apply a random circular offset
         order = rng.permutation(n_blocks)
-        perm_mask = np.concatenate([blocks[k] for k in order])[:n]
-        shift = int(rng.integers(0, n))
+        perm_mask = np.concatenate([blocks[k] for k in order])[:n_cal]
+        shift = int(rng.integers(0, n_cal))
         if shift > 0:
             perm_mask = np.roll(perm_mask, shift)
-        sub = y[perm_mask]
-        if sub.size < 2:
+        sub_mask = perm_mask & valid
+        if int(np.sum(sub_mask)) < 2:
             continue
+        sub = y_cal[sub_mask]
         std = float(np.std(sub, ddof=1))
         if std <= 1e-12:
             continue
@@ -484,9 +496,14 @@ def evaluate_conditional_regime(
     target_icir = _annualized_icir(ic_arr[active_mask], eff_ann)
     c1_pass = math.isfinite(target_icir) and target_icir >= cfg.target_icir_min
 
-    # C2: HAC interaction t-stat (enforce >= horizon - 1 lags for overlapping multi-day IC)
+    # C2: Calendar-aligned HAC interaction t-stat (enforce >= horizon - 1 lags for overlapping IC)
     eff_hac_lags = max(int(cfg.hac_lags), int(cfg.horizon) - 1)
-    beta_diff, t_stat = _newey_west_interaction_tstat(ic_arr, active_mask, max_lags=eff_hac_lags)
+    beta_diff, t_stat = _newey_west_interaction_tstat(
+        ic_aligned,
+        active_cal,
+        max_lags=eff_hac_lags,
+        valid_mask=valid_mask,
+    )
     c2_pass = math.isfinite(t_stat) and t_stat >= cfg.interaction_tstat_min
 
     # C3: Sample breadth + distinct episodes on calendar grid + Leave-One-Episode-Out (LOEO)
@@ -564,15 +581,17 @@ def evaluate_conditional_regime(
     )
     c5_pass = math.isfinite(lag5_icir) and lag5_icir >= c5_threshold
 
-    # C6: Circular-block permutation null
+    # C6: Calendar-aligned circular-block permutation null (enforce block_size >= horizon)
+    eff_perm_block = max(int(cfg.permutation_block_size), int(cfg.horizon))
     perm_p = _circular_block_permutation_pvalue(
-        ic_arr,
-        active_mask,
+        ic_aligned,
+        active_cal,
         target_icir,
         n_trials=cfg.permutation_trials,
-        block_size=cfg.permutation_block_size,
+        block_size=eff_perm_block,
         seed=cfg.random_seed,
         ann_factor=eff_ann,
+        valid_mask=valid_mask,
     )
     c6_pass = math.isfinite(perm_p) and perm_p < cfg.permutation_pvalue_max
 
@@ -624,7 +643,7 @@ def evaluate_conditional_regime(
             passed=c6_pass,
             metric_value=perm_p,
             threshold=cfg.permutation_pvalue_max,
-            detail=f"B={cfg.permutation_trials}, block={cfg.permutation_block_size}, p={perm_p:.4f}",
+            detail=f"B={cfg.permutation_trials}, block={eff_perm_block}, p={perm_p:.4f}",
         ),
     )
 
