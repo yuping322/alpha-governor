@@ -171,3 +171,43 @@ def test_migrated_cluster_capped_weights_invariants_and_guards() -> None:
 
     with pytest.raises(TypeError):
         cluster_capped_weights({"a": True, "b": 1.0}, {"a": "c1", "b": "c2"}, max_cluster_weight=0.6)  # type: ignore[dict-item]
+
+
+def test_manifest_parses_entry_family_neutralize_mode_and_half_life() -> None:
+    payload = _signed_manifest()
+    payload["factors"]["f_main"].update(
+        {
+            "family": "momentum",
+            "neutralize_mode": "ward_cluster",
+            "half_life_days": 12.5,
+        }
+    )
+    payload["manifest_sha256"] = compute_manifest_sha256(payload)
+
+    # Without override maps, manifest fields must be preserved instead of collapsing to defaults.
+    metas = load_factor_metas_from_manifest(payload, verify_sha256=True, require_sha256=True)
+    m = {x.factor_id: x for x in metas}["f_main"]
+    assert m.family == "momentum"
+    assert m.neutralize_mode == "ward_cluster"
+    assert m.half_life_days == 12.5
+
+    # Explicit override maps still take precedence over manifest JSON entries.
+    metas_override = load_factor_metas_from_manifest(
+        payload,
+        family_map={"f_main": "custom_fam"},
+        neutralize_mode_map={"f_main": "none"},
+        verify_sha256=True,
+    )
+    assert {x.factor_id: x for x in metas_override}["f_main"].family == "custom_fam"
+    assert {x.factor_id: x for x in metas_override}["f_main"].neutralize_mode == "none"
+
+    # Invalid neutralize_mode or half_life_days in manifest must raise ValueError.
+    bad_neut = _signed_manifest()
+    bad_neut["factors"]["f_main"]["neutralize_mode"] = "bogus_mode"
+    with pytest.raises(ValueError, match="neutralize_mode"):
+        load_factor_metas_from_manifest(bad_neut, verify_sha256=False)
+
+    bad_hl = _signed_manifest()
+    bad_hl["factors"]["f_main"]["half_life_days"] = -5.0
+    with pytest.raises(ValueError, match="half_life_days"):
+        load_factor_metas_from_manifest(bad_hl, verify_sha256=False)

@@ -431,7 +431,14 @@ def load_factor_metas_from_manifest(
         if require_gate6_pass and not gate6_pass:
             continue
 
-        family = family_map.get(fid, default_family) if family_map else default_family
+        manifest_family = entry.get("family")
+        if family_map and fid in family_map:
+            family = family_map[fid]
+        elif manifest_family is not None:
+            family = _require_non_empty_str(manifest_family, f"{fid}.family")
+        else:
+            family = default_family
+
         if base_weight_map and fid in base_weight_map:
             base_weight = base_weight_map[fid]
         else:
@@ -447,11 +454,28 @@ def load_factor_metas_from_manifest(
         else:
             regime_affinity = default_regime_affinity
 
-        neutralize_mode = (
-            neutralize_mode_map.get(fid, default_neutralize_mode)
-            if neutralize_mode_map
-            else default_neutralize_mode
-        )
+        manifest_neut = entry.get("neutralize_mode")
+        if neutralize_mode_map and fid in neutralize_mode_map:
+            neutralize_mode = neutralize_mode_map[fid]
+        elif manifest_neut is not None:
+            if not isinstance(manifest_neut, str) or manifest_neut not in _VALID_NEUTRALIZE_MODES:
+                raise ValueError(
+                    f"Factor {fid!r} has invalid neutralize_mode {manifest_neut!r}; "
+                    f"expected one of {sorted(_VALID_NEUTRALIZE_MODES)}"
+                )
+            neutralize_mode = manifest_neut  # type: ignore[assignment]
+        else:
+            neutralize_mode = default_neutralize_mode
+
+        manifest_hl = entry.get("half_life_days")
+        if manifest_hl is not None:
+            half_life_days = _require_finite_float(manifest_hl, f"{fid}.half_life_days")
+            if half_life_days <= 0.0:
+                raise ValueError(
+                    f"Factor {fid!r} has invalid half_life_days {half_life_days!r}; expected > 0"
+                )
+        else:
+            half_life_days = float(best_horizon)
 
         raw_targets = entry.get("target_regimes") or ()
         if isinstance(raw_targets, (str, bytes)):
@@ -468,7 +492,7 @@ def load_factor_metas_from_manifest(
             FactorMeta(
                 factor_id=fid,
                 family=family,
-                half_life_days=float(best_horizon),
+                half_life_days=half_life_days,
                 base_weight=base_weight,
                 regime_affinity=regime_affinity,
                 allowed_pools=allowed_pools,
