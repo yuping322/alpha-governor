@@ -125,6 +125,10 @@ class DualHorizonStaggeredExecutor:
         self._last_blended: dict[str, float] = {}
         self.last_net_trades: dict[str, float] = {}
         self.last_gross_vs_net_turnover_saved: float = 0.0
+        self._last_day_index: int | None = None
+        self._pre_step_tranches: dict[str, list[dict[str, float]]] = {}
+        self._pre_step_blended: dict[str, float] = {}
+        self._pre_step_pending_exits: set[str] = set()
 
     def reset(self) -> None:
         for cfg, _ in self.sleeves:
@@ -132,6 +136,10 @@ class DualHorizonStaggeredExecutor:
         self._last_blended = {}
         self.last_net_trades = {}
         self.last_gross_vs_net_turnover_saved = 0.0
+        self._last_day_index = None
+        self._pre_step_tranches = {}
+        self._pre_step_blended = {}
+        self._pre_step_pending_exits = set()
         if self.overlay is not None:
             self.overlay.pending_exits.clear()
 
@@ -161,6 +169,22 @@ class DualHorizonStaggeredExecutor:
         require_bool(reconcile_overlay, "reconcile_overlay")
         require_bool(net_target_execution, "net_target_execution")
         min_trade_threshold = require_float(min_trade_threshold, "min_trade_threshold", min_value=0.0)
+        if self._last_day_index == day_index:
+            self._tranche_holdings = {
+                k: [dict(t) for t in v] for k, v in self._pre_step_tranches.items()
+            }
+            self._last_blended = dict(self._pre_step_blended)
+            if self.overlay is not None:
+                self.overlay.pending_exits = set(self._pre_step_pending_exits)
+        else:
+            self._last_day_index = day_index
+            self._pre_step_tranches = {
+                k: [dict(t) for t in v] for k, v in self._tranche_holdings.items()
+            }
+            self._pre_step_blended = dict(self._last_blended)
+            self._pre_step_pending_exits = (
+                set(self.overlay.pending_exits) if self.overlay is not None else set()
+            )
         blended: dict[str, float] = {}
         rebalanced_any = False
 

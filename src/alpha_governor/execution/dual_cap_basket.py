@@ -130,6 +130,7 @@ def project_dual_group_weight_caps(
     n_iters = require_int(n_iters, "n_iters", min_value=1)
     if len({str(s) for s in selected}) != len(selected):
         raise ValueError("selected contains duplicate symbol labels")
+    reject_bool_numeric(raw_w, "raw_w")
     n = len(selected)
     arr = np.asarray(raw_w, dtype=np.float64).ravel()
     if n == 0:
@@ -138,8 +139,11 @@ def project_dual_group_weight_caps(
         raise ValueError(f"raw_w length ({arr.size}) must match selected length ({n}).")
 
     w = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
+    max_w = float(np.max(w)) if w.size else 0.0
+    if max_w > 1e100:
+        w = w / max_w
     s = float(w.sum())
-    if s <= 1e-12:
+    if not math.isfinite(s) or s <= 1e-12:
         w = np.full(n, 1.0 / n, dtype=np.float64)
     else:
         w /= s
@@ -166,7 +170,9 @@ def project_dual_group_weight_caps(
         }
         clu_feasible = sum(clu_caps.values()) >= 1.0 - 1e-9
 
-    for _ in range(max(1, n_iters)):
+    eff_iters = max(n_iters, 50)
+    joint_infeasible = False
+    for _ in range(eff_iters):
         w = np.minimum(w, eff_single)
 
         if ind_feasible:
@@ -187,32 +193,59 @@ def project_dual_group_weight_caps(
             return np.full(n, 1.0 / n, dtype=np.float64)
 
         rem = 1.0 - total
-        if abs(rem) <= 1e-9:
+        if abs(rem) <= 1e-12:
             break
 
         if rem > 0.0:
             ind_totals = {k: float(w[v].sum()) for k, v in ind_groups.items()}
             clu_totals = {k: float(w[v].sum()) for k, v in clu_groups.items()} if clu_feasible else {}
-            free_mask = np.zeros(n, dtype=bool)
+            headroom = np.zeros(n, dtype=np.float64)
             for i in range(n):
-                ok_single = w[i] < eff_single - 1e-9
-                ok_ind = (not ind_feasible) or (ind_totals[ind_labels[i]] < industry_cap - 1e-9)
-                ok_clu = (not clu_feasible) or (clu_totals[clu_labels[i]] < clu_caps[clu_labels[i]] - 1e-9)
-                free_mask[i] = ok_single and ok_ind and ok_clu
+                hr = max(0.0, eff_single - float(w[i]))
+                if ind_feasible:
+                    hr = min(hr, max(0.0, industry_cap - ind_totals[ind_labels[i]]))
+                if clu_feasible:
+                    hr = min(hr, max(0.0, clu_caps[clu_labels[i]] - clu_totals[clu_labels[i]]))
+                headroom[i] = hr
 
+            free_mask = headroom > 1e-12
             if np.any(free_mask):
                 free_sum = float(w[free_mask].sum())
                 if free_sum > 1e-12:
-                    w[free_mask] += rem * (w[free_mask] / free_sum)
+                    prop = rem * (w[free_mask] / free_sum)
                 else:
-                    w[free_mask] += rem / float(free_mask.sum())
+                    prop = np.full(int(free_mask.sum()), rem / float(free_mask.sum()), dtype=np.float64)
+                add = np.minimum(prop, headroom[free_mask])
+                if float(add.sum()) <= 1e-15:
+                    add = headroom[free_mask] * min(1.0, rem / max(float(headroom[free_mask].sum()), 1e-15))
+                w[free_mask] += add
             else:
-                w /= total
+                joint_infeasible = True
                 break
         else:
             w /= total
 
-    w /= max(float(w.sum()), 1e-12)
+    # Final hard-cap clamp without scaling UP past feasible caps
+    w = np.minimum(np.maximum(w, 0.0), eff_single)
+    if ind_feasible:
+        for idxs in ind_groups.values():
+            grp_sum = float(w[idxs].sum())
+            if grp_sum > industry_cap and grp_sum > 1e-12:
+                w[idxs] *= industry_cap / grp_sum
+    if clu_feasible:
+        for cid, idxs in clu_groups.items():
+            cap = clu_caps[cid]
+            grp_sum = float(w[idxs].sum())
+            if grp_sum > cap and grp_sum > 1e-12:
+                w[idxs] *= cap / grp_sum
+
+    total_final = float(w.sum())
+    if total_final > 1.0 + 1e-12:
+        w /= total_final
+    elif joint_infeasible and total_final > 1e-12:
+        # When industry x cluster intersection has zero remaining headroom (< 1.0),
+        # keep weights strictly within all caps (residual stays in cash) rather than breaching caps.
+        pass
     return w
 
 
@@ -249,10 +282,13 @@ def _compute_raw_weights(
         )
         min_val = float(np.min(vals))
         shifted = vals - min_val + 0.01 if min_val < 0.01 else vals
+        max_sh = float(np.max(shifted)) if shifted.size > 0 else 0.0
+        if max_sh > 1e100:
+            shifted = shifted / max_sh
         mean_val = float(np.mean(shifted))
         scaled = shifted / (mean_val if mean_val > 1e-12 else 1.0)
         log_w = score_tilt * np.log(np.maximum(scaled, 1e-6))
-        log_w = log_w - float(np.max(log_w))
+        log_w = np.clip(log_w - float(np.max(log_w)), -500.0, 0.0)
         return np.exp(log_w)
 
     return np.full(n, 1.0 / n, dtype=np.float64)
@@ -468,24 +504,23 @@ def build_dual_cap_buffered_basket(
         final_w = np.where(np.isfinite(raw_w) & (raw_w > 0.0), raw_w, 0.0)
         tot = float(final_w.sum())
         final_w = np.full(len(selected), 1.0 / len(selected), dtype=np.float64) if tot <= 1e-12 else final_w / tot
-        for _ in range(len(selected) + 1):
-            over = final_w > eff_max_w + 1e-12
+        capped_mask = np.zeros(len(selected), dtype=bool)
+        for _ in range(len(selected) + 2):
+            over = (~capped_mask) & (final_w > eff_max_w + 1e-15)
             if not np.any(over):
                 break
-            excess = float(np.sum(final_w[over] - eff_max_w))
-            final_w = np.where(over, eff_max_w, final_w)
-            free = final_w < eff_max_w - 1e-12
-            if not np.any(free) or excess <= 1e-15:
+            capped_mask |= over
+            final_w[capped_mask] = eff_max_w
+            rem_w = max(0.0, 1.0 - float(final_w[capped_mask].sum()))
+            uncapped = ~capped_mask
+            if not np.any(uncapped):
                 break
-            free_sum = float(np.sum(final_w[free]))
-            if free_sum > 1e-12:
-                final_w[free] += excess * (final_w[free] / free_sum)
+            u_sum = float(final_w[uncapped].sum())
+            if u_sum > 1e-15:
+                final_w[uncapped] *= rem_w / u_sum
             else:
-                final_w[free] += excess / float(np.sum(free))
-        final_w = np.minimum(final_w, eff_max_w)
-        tot_final = float(final_w.sum())
-        if tot_final > 1e-12 and abs(tot_final - 1.0) > 1e-9:
-            final_w /= tot_final
+                final_w[uncapped] = rem_w / float(uncapped.sum())
+        final_w = np.minimum(np.maximum(final_w, 0.0), eff_max_w)
 
     return {sym: float(final_w[i]) for i, sym in enumerate(selected) if float(final_w[i]) > 1e-12}
 

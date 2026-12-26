@@ -25,6 +25,15 @@ def is_constant_1d(values: object) -> bool:
     v_max = float(np.max(arr))
     if v_min == v_max:
         return True
+    max_abs = max(abs(v_min), abs(v_max))
+    if max_abs > 1e100:
+        scaled = arr / max_abs
+        mean_s = float(np.mean(scaled))
+        pop_std_s = float(np.std(scaled, ddof=0))
+        if not math.isfinite(pop_std_s):
+            return False
+        tol_s = STD_TOL * max(1.0 / max_abs, abs(mean_s))
+        return pop_std_s <= tol_s
     mean = float(np.mean(arr))
     pop_std = float(np.std(arr, ddof=0))
     if not math.isfinite(pop_std):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 from collections.abc import Mapping
 from typing import Any
@@ -123,6 +124,36 @@ def require_unique_str_index(series: pd.Series, name: str) -> pd.Series:
     return out
 
 
+def validate_datetime_index(idx: pd.Index, name: str) -> None:
+    """Reject duplicate labels, NaT/missing values, and tz-aware/mixed-tz datetimes on an index."""
+    if not idx.is_unique:
+        raise ValueError(f"Parameter '{name}' must not contain duplicate date index labels.")
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.tz is not None:
+            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
+        if idx.isna().any():
+            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+        return
+    if idx.dtype == object and len(idx) > 0:
+        for val in idx:
+            if val is pd.NaT or (isinstance(val, float) and math.isnan(val)):
+                raise ValueError(f"Parameter '{name}' date index must not contain NaT/NaN values.")
+            if isinstance(val, (pd.Timestamp, _dt.datetime)) and val.tzinfo is not None:
+                raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
+
+
+def validate_naive_timestamp(value: Any, name: str) -> pd.Timestamp:
+    """Parse ``value`` as a non-NaT, timezone-naive ``pd.Timestamp``."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise ValueError(f"Parameter '{name}' must be a valid timezone-naive timestamp; got {value!r}")
+    ts = pd.Timestamp(value)
+    if pd.isna(ts):
+        raise ValueError(f"Parameter '{name}' must not be NaT; got {value!r}")
+    if ts.tzinfo is not None:
+        raise ValueError(f"Parameter '{name}' must be timezone-naive; got {value!r}")
+    return ts
+
+
 __all__ = [
     "reject_bool_numeric",
     "require_bool",
@@ -131,4 +162,6 @@ __all__ = [
     "require_non_empty_str",
     "require_unique_str_index",
     "sanitize_finite_weights",
+    "validate_datetime_index",
+    "validate_naive_timestamp",
 ]

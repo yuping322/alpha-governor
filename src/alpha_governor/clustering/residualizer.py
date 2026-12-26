@@ -7,6 +7,7 @@ cluster demeaning (avoiding dual industry+cluster over-neutralization, Fix #8).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,6 +20,7 @@ from .._validation import (
     require_float,
     require_int,
     require_unique_str_index,
+    validate_datetime_index,
 )
 from .stock_cluster import (
     UNCLUSTERED_LABEL,
@@ -65,7 +67,7 @@ class WardClusterResidualizer:
     def residualize_cross_section(
         self,
         raw_scores: pd.Series,
-        cluster_map: dict[str, int | str],
+        cluster_map: Mapping[str, int | str],
     ) -> pd.Series:
         """Demean (and optionally scale) a single date's cross-section within Ward clusters.
 
@@ -83,7 +85,16 @@ class WardClusterResidualizer:
 
         global_mean = float(valid.mean())
         global_const = is_constant_1d(valid.to_numpy(dtype=np.float64))
-        global_std = 1.0 if global_const else float(valid.std(ddof=1))
+        if global_const:
+            global_std = 1.0
+        else:
+            v_arr = valid.to_numpy(dtype=np.float64)
+            v_max = float(np.max(np.abs(v_arr)))
+            global_std = (
+                float(np.std(v_arr / v_max, ddof=1)) * v_max
+                if v_max > 1e100
+                else float(np.std(v_arr, ddof=1))
+            )
         if not np.isfinite(global_std) or global_std <= 0.0:
             global_const = True
             global_std = 1.0
@@ -108,7 +119,13 @@ class WardClusterResidualizer:
                 if is_constant_1d(vals_arr):
                     out.loc[members] = 0.0
                 else:
-                    sd = float(vals.std(ddof=1))
+                    va = vals.to_numpy(dtype=np.float64)
+                    va_max = float(np.max(np.abs(va)))
+                    sd = (
+                        float(np.std(va / va_max, ddof=1)) * va_max
+                        if va_max > 1e100
+                        else float(np.std(va, ddof=1))
+                    )
                     sd = sd if (np.isfinite(sd) and sd > 0.0) else global_std
                     out.loc[members] = (vals - mu) / sd
             else:
@@ -139,16 +156,12 @@ class WardClusterResidualizer:
         """
         reject_bool_numeric(factor_panel, "factor_panel")
         reject_bool_numeric(returns_panel, "returns_panel")
-        for _name, _panel in (("factor_panel", factor_panel), ("returns_panel", returns_panel)):
-            if isinstance(_panel.index, pd.DatetimeIndex):
-                if _panel.index.tz is not None:
-                    raise ValueError(f"{_name} must have a timezone-naive date index")
-                if _panel.index.isna().any():
-                    raise ValueError(f"{_name} date index must not contain NaT values")
-        if factor_panel.index.has_duplicates:
-            raise ValueError("factor_panel contains duplicate date index labels")
+        validate_datetime_index(factor_panel.index, "factor_panel")
+        validate_datetime_index(returns_panel.index, "returns_panel")
         if factor_panel.columns.astype(str).has_duplicates:
             raise ValueError("factor_panel contains duplicate symbol columns")
+        if returns_panel.columns.astype(str).has_duplicates:
+            raise ValueError("returns_panel contains duplicate symbol columns")
         resid = pd.DataFrame(np.nan, index=factor_panel.index, columns=factor_panel.columns, dtype=np.float64)
         labels = pd.DataFrame(index=factor_panel.index, columns=factor_panel.columns, dtype=object)
 

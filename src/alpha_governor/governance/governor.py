@@ -164,6 +164,9 @@ class _CausalPoolState:
     def __init__(self) -> None:
         self.prev_long: dict[str, pd.Series] = {}
         self.prev_veto: dict[str, pd.Series] = {}
+        self.last_t: dict[str, int] = {}
+        self.pre_last_long: dict[str, pd.Series | None] = {}
+        self.pre_last_veto: dict[str, pd.Series | None] = {}
 
 
 class UnifiedAlphaGovernor:
@@ -401,6 +404,13 @@ class UnifiedAlphaGovernor:
                 f"Length mismatch: signal_days={len(signal_days)}, "
                 f"long_ex_df={len(long_ex_df)}, veto_ex_df={len(veto_ex_df)}"
             )
+        if long_ex_df.columns.astype(str).has_duplicates:
+            raise ValueError("long_ex_df contains duplicate factor columns")
+        if veto_ex_df.columns.astype(str).has_duplicates:
+            raise ValueError("veto_ex_df contains duplicate factor columns")
+        validated_days = [require_int(sd, "signal_days entry") for sd in signal_days]
+        if len(set(validated_days)) != len(validated_days):
+            raise ValueError("signal_days contains duplicate day indices")
         if not live_ids:
             warnings.warn(
                 "UnifiedAlphaGovernor: no live factors available; returning zero weights",
@@ -411,7 +421,7 @@ class UnifiedAlphaGovernor:
             return zeros, zeros.copy()
 
         cutoff = t - (self.cfg.horizon_days + 1)
-        g_exp = [gi for gi, s in enumerate(signal_days) if s <= cutoff]
+        g_exp = [gi for gi, s in enumerate(validated_days) if s <= cutoff]
         if len(g_exp) < 6:
             warnings.warn(
                 f"UnifiedAlphaGovernor: fewer than 6 causal observations ({len(g_exp)}); "
@@ -424,7 +434,9 @@ class UnifiedAlphaGovernor:
                 [1.0 if fid in live_set else 0.0 for fid in self.factor_ids], dtype=np.float64
             )
             uni /= max(float(uni.sum()), 1.0)
-            s_uni = pd.Series(uni, index=self.factor_ids, dtype=np.float64)
+            s_uni = self._project_caps(
+                pd.Series(uni, index=self.factor_ids, dtype=np.float64), live_ids
+            )
             return s_uni, s_uni.copy()
 
         missing_l = [fid for fid in live_ids if fid not in long_ex_df.columns]
@@ -440,7 +452,7 @@ class UnifiedAlphaGovernor:
 
         g_roll = [
             gi
-            for gi, s in enumerate(signal_days)
+            for gi, s in enumerate(validated_days)
             if (cutoff - self.cfg.rolling_window_days) <= s <= cutoff
         ]
         if len(g_roll) >= 12:
@@ -481,8 +493,17 @@ class UnifiedAlphaGovernor:
             corr_penalty=corr_penalty,
         )
 
-        wl = self._apply_ema_and_caps(wl, state.prev_long.get(pool_key), live_ids)
-        wv = self._apply_ema_and_caps(wv, state.prev_veto.get(pool_key), live_ids)
+        if state.last_t.get(pool_key) == t:
+            prev_l = state.pre_last_long.get(pool_key)
+            prev_v = state.pre_last_veto.get(pool_key)
+        else:
+            prev_l = state.prev_long.get(pool_key)
+            prev_v = state.prev_veto.get(pool_key)
+            state.pre_last_long[pool_key] = prev_l.copy() if prev_l is not None else None
+            state.pre_last_veto[pool_key] = prev_v.copy() if prev_v is not None else None
+            state.last_t[pool_key] = t
+        wl = self._apply_ema_and_caps(wl, prev_l, live_ids)
+        wv = self._apply_ema_and_caps(wv, prev_v, live_ids)
         state.prev_long[pool_key] = wl.copy()
         state.prev_veto[pool_key] = wv.copy()
         return wl, wv
@@ -597,22 +618,22 @@ class UnifiedAlphaGovernor:
             binary_excl |= hit
 
         # 2. Continuous tail gates
-        for rule in self.cfg.continuous_avoid_gates:
-            raw = gate_inputs.get(rule.factor_id)
+        for c_rule in self.cfg.continuous_avoid_gates:
+            raw = gate_inputs.get(c_rule.factor_id)
             if raw is None or raw.empty:
                 continue
-            reject_bool_numeric(raw, f"gate_inputs[{rule.factor_id!r}]")
-            raw_clean = require_unique_str_index(raw, f"gate_inputs[{rule.factor_id!r}]")
+            reject_bool_numeric(raw, f"gate_inputs[{c_rule.factor_id!r}]")
+            raw_clean = require_unique_str_index(raw, f"gate_inputs[{c_rule.factor_id!r}]")
             s = pd.to_numeric(raw_clean, errors="coerce").reindex(idx)
             finite = s.notna() & np.isfinite(s.to_numpy(dtype=np.float64))
             valid = s[finite]
             if len(valid) < 5:
                 continue
-            if rule.drop_high_tail:
-                q_cut = float(valid.quantile(1.0 - rule.drop_pct))
+            if c_rule.drop_high_tail:
+                q_cut = float(valid.quantile(1.0 - c_rule.drop_pct))
                 hit = finite & (s >= q_cut)
             else:
-                q_cut = float(valid.quantile(rule.drop_pct))
+                q_cut = float(valid.quantile(c_rule.drop_pct))
                 hit = finite & (s <= q_cut)
             cont_excl |= hit
 

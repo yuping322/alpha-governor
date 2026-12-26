@@ -24,6 +24,7 @@ from alpha_governor._validation import (
     require_float,
     require_int,
     require_non_empty_str,
+    validate_datetime_index,
 )
 
 FactorRouteDecision = Literal[
@@ -108,8 +109,7 @@ def validate_and_sort_time_series(
             f"Parameter '{name}' must be a pandas Series, got {type(obj).__name__}."
         )
     idx = obj.index
-    if not idx.is_unique:
-        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    validate_datetime_index(idx, name)
     reject_bool_numeric(obj, name)
     if not (
         pd.api.types.is_numeric_dtype(obj.dtype)
@@ -121,11 +121,6 @@ def validate_and_sort_time_series(
     arr = obj.to_numpy(dtype=np.float64, copy=False)
     if arr.size > 0 and np.isinf(arr).any():
         raise ValueError(f"Parameter '{name}' must not contain infinite (+/-inf) values.")
-    if isinstance(idx, pd.DatetimeIndex):
-        if idx.tz is not None:
-            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
-        if idx.isna().any():
-            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
     if len(idx) > 1 and not idx.is_monotonic_increasing:
         return obj.sort_index()
     return obj
@@ -140,13 +135,7 @@ def validate_and_sort_label_series(
             f"Parameter '{name}' must be a pandas Series, got {type(obj).__name__}."
         )
     idx = obj.index
-    if not idx.is_unique:
-        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
-    if isinstance(idx, pd.DatetimeIndex):
-        if idx.tz is not None:
-            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
-        if idx.isna().any():
-            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+    validate_datetime_index(idx, name)
     if len(idx) > 1 and not idx.is_monotonic_increasing:
         return obj.sort_index()
     return obj
@@ -262,10 +251,15 @@ def _annualized_icir(values: np.ndarray, ann_factor: float = 252.0) -> float:
     finite = values[np.isfinite(values)]
     if finite.size < 2:
         return float("nan")
-    std = float(np.std(finite, ddof=1))
-    if not math.isfinite(std) or std <= 1e-12:
+    max_abs = float(np.max(np.abs(finite)))
+    if max_abs == 0.0:
         return float("nan")
-    return float(np.mean(finite) / std * math.sqrt(ann_factor))
+    work = finite / max_abs if max_abs > 1e100 else finite
+    std = float(np.std(work, ddof=1))
+    thresh = 1e-12 / max_abs if max_abs > 1e100 else 1e-12
+    if not math.isfinite(std) or std <= thresh:
+        return float("nan")
+    return float(np.mean(work) / std * math.sqrt(ann_factor))
 
 
 def _newey_west_interaction_tstat(
@@ -302,14 +296,18 @@ def _newey_west_interaction_tstat(
         [[xtx[1, 1], -xtx[0, 1]], [-xtx[1, 0], xtx[0, 0]]],
         dtype=np.float64,
     ) / det
-    beta_hat = xtx_inv @ (X.T @ y)
-    resid = y - X @ beta_hat
+    y_max = float(np.max(np.abs(y))) if y.size else 0.0
+    y_scale = y_max if y_max > 1e100 else 1.0
+    ys = y / y_scale
+    beta_hat_s = xtx_inv @ (X.T @ ys)
+    resid_s = ys - X @ beta_hat_s
+    beta_out = float(beta_hat_s[1] * y_scale)
 
     # Embed score rows onto the uncompressed calendar grid so lag-l pairs strictly
     # represent true calendar separation l (invalid dates contribute 0 to Gamma_l).
     n_cal = int(ic.size)
     xu_cal = np.zeros((n_cal, 2), dtype=np.float64)
-    xu_cal[valid] = X * resid[:, None]
+    xu_cal[valid] = X * resid_s[:, None]
     S = xu_cal.T @ xu_cal
     L = min(max(0, int(max_lags)), n_cal - 1)
     for lag in range(1, L + 1):
@@ -319,10 +317,11 @@ def _newey_west_interaction_tstat(
 
     cov = xtx_inv @ S @ xtx_inv
     var_beta = float(cov[1, 1])
-    if not math.isfinite(var_beta) or var_beta <= 1e-18:
-        return float(beta_hat[1]), float("nan")
-    t_stat = float(beta_hat[1] / math.sqrt(var_beta))
-    return float(beta_hat[1]), t_stat
+    var_thresh = 1e-18 / (y_scale * y_scale) if y_scale > 1.0 else 1e-18
+    if not math.isfinite(var_beta) or var_beta <= var_thresh:
+        return beta_out, float("nan")
+    t_stat = float(beta_hat_s[1] / math.sqrt(var_beta))
+    return beta_out, t_stat
 
 
 def _segment_episodes(active_mask: np.ndarray, min_gap: int = 10) -> list[np.ndarray]:
@@ -383,10 +382,15 @@ def _circular_block_permutation_pvalue(
         if int(np.sum(sub_mask)) < 2:
             continue
         sub = y_cal[sub_mask]
-        std = float(np.std(sub, ddof=1))
-        if std <= 1e-12:
+        sub_max = float(np.max(np.abs(sub)))
+        if sub_max == 0.0:
             continue
-        icir_sim = float(np.mean(sub) / std * sqrt_ann)
+        sub_w = sub / sub_max if sub_max > 1e100 else sub
+        std = float(np.std(sub_w, ddof=1))
+        sub_thresh = 1e-12 / sub_max if sub_max > 1e100 else 1e-12
+        if not math.isfinite(std) or std <= sub_thresh:
+            continue
+        icir_sim = float(np.mean(sub_w) / std * sqrt_ann)
         if icir_sim >= observed_icir:
             exceed += 1
     return float((exceed + 1) / (trials + 1))

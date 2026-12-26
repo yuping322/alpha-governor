@@ -94,6 +94,11 @@ class LifecycleManager:
         self.states: dict[str, FactorState] = {}
         self.periods_in_state: dict[str, int] = {}
         self.history: list[dict[str, Any]] = []
+        self._last_asof_key: str | None = None
+        self._last_asof_ts: pd.Timestamp | None = None
+        self._pre_last_states: dict[str, FactorState] = {}
+        self._pre_last_periods: dict[str, int] = {}
+        self._pre_last_history_len: int = 0
 
         if initial_states:
             for group, state in initial_states.items():
@@ -219,6 +224,48 @@ class LifecycleManager:
         dict[str, FactorState]
             Updated mapping of group name to ``FactorState``.
         """
+        if metrics_df is not None and not metrics_df.empty and metrics_df.index.astype(str).has_duplicates:
+            raise ValueError("metrics_df contains duplicate group labels")
+
+        # Same-date idempotency: re-calling update_states for the same asof_date
+        # restores the pre-date snapshot before re-evaluating transitions.
+        date_key: str | None = None
+        if asof_date is not None:
+            parsed_ts: pd.Timestamp | None = None
+            if not isinstance(asof_date, (bool, np.bool_)):
+                try:
+                    cand_ts = pd.Timestamp(asof_date)
+                    if not pd.isna(cand_ts) and cand_ts.tzinfo is None:
+                        parsed_ts = cand_ts
+                except (ValueError, TypeError):
+                    parsed_ts = None
+            date_key = (
+                asof_date.isoformat()
+                if isinstance(asof_date, pd.Timestamp)
+                else str(asof_date)
+            )
+            if (
+                parsed_ts is not None
+                and self._last_asof_ts is not None
+                and parsed_ts < self._last_asof_ts
+            ):
+                raise ValueError(
+                    f"asof_date must be monotonically non-decreasing; got {asof_date!r} < {self._last_asof_ts.isoformat()}"
+                )
+            if date_key == self._last_asof_key or (
+                parsed_ts is not None and self._last_asof_ts is not None and parsed_ts == self._last_asof_ts
+            ):
+                self.states = dict(self._pre_last_states)
+                self.periods_in_state = dict(self._pre_last_periods)
+                del self.history[self._pre_last_history_len :]
+            else:
+                self._last_asof_key = date_key
+                if parsed_ts is not None:
+                    self._last_asof_ts = parsed_ts
+                self._pre_last_states = dict(self.states)
+                self._pre_last_periods = dict(self.periods_in_state)
+                self._pre_last_history_len = len(self.history)
+
         # Ensure any groups present in metrics_df or data_health_ok are registered.
         observed_groups: set[str] = set(self.states.keys())
         if metrics_df is not None and not metrics_df.empty:

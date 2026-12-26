@@ -142,10 +142,18 @@ class FactorMeta:
             raise TypeError(
                 f"target_regimes must be a collection of regime labels, not {type(self.target_regimes).__name__}"
             )
-        t_regs = frozenset(str(r).strip().upper() for r in self.target_regimes if str(r).strip())
+        for r in self.target_regimes:
+            if not isinstance(r, str):
+                raise TypeError(f"target_regimes entries must be str; got {r!r}")
+        t_regs = frozenset(r.strip().upper() for r in self.target_regimes if r.strip())
         object.__setattr__(self, "target_regimes", t_regs)
 
         if self.conditional_icir_by_regime is not None:
+            if not isinstance(self.conditional_icir_by_regime, Mapping):
+                raise TypeError(
+                    "conditional_icir_by_regime must be a Mapping; "
+                    f"got {type(self.conditional_icir_by_regime).__name__}"
+                )
             cleaned_icir: dict[str, float] = {}
             for k, v in self.conditional_icir_by_regime.items():
                 if v is not None:
@@ -514,6 +522,7 @@ def load_factor_metas_from_manifest(
                 )
 
         raw_targets = entry.get("target_regimes")
+        target_regimes: frozenset[str]
         if "target_regimes" not in entry:
             target_regimes = frozenset()
         elif not isinstance(raw_targets, list):
@@ -536,7 +545,6 @@ def load_factor_metas_from_manifest(
 
         off_floor = entry.get("off_regime_floor_ic")
         raw_valid_regime = entry.get("valid_regime")
-        valid_regime = "" if raw_valid_regime is None else raw_valid_regime
 
         metas.append(
             FactorMeta(
@@ -553,7 +561,19 @@ def load_factor_metas_from_manifest(
                 target_regimes=target_regimes,
                 conditional_icir_by_regime=cond_icir,
                 off_regime_floor_ic=off_floor,
-                valid_regime=valid_regime,
+                valid_regime=(
+                    ""
+                    if raw_valid_regime is None
+                    else (
+                        raw_valid_regime
+                        if isinstance(raw_valid_regime, str)
+                        else (_ for _ in ()).throw(
+                            TypeError(
+                                f"Factor {fid!r} valid_regime must be a str; got {raw_valid_regime!r}"
+                            )
+                        )
+                    )
+                ),
                 eval_window_days=(
                     _require_strict_int(
                         entry["eval_window_days"], f"factors[{fid!r}].eval_window_days"

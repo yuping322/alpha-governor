@@ -22,7 +22,14 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import squareform
 
 from .._numerics import is_constant_1d
-from .._validation import reject_bool_numeric, require_bool, require_float, require_int
+from .._validation import (
+    reject_bool_numeric,
+    require_bool,
+    require_float,
+    require_int,
+    validate_datetime_index,
+    validate_naive_timestamp,
+)
 
 UNCLUSTERED_LABEL = "C_UNCLUSTERED"
 META_LOW_VOL = "LOW_VOL_CLUSTER"
@@ -145,9 +152,12 @@ def residualize_returns_ols(
         fin_mv = np.isfinite(mv)
         if int(np.sum(fin_mv)) >= 4:
             mv_clean = np.where(fin_mv, mv, float(np.nanmedian(mv[fin_mv])))
-            mv_std = float(np.std(mv_clean))
-            if mv_std > 1e-12:
-                cols.append((mv_clean - float(np.mean(mv_clean))) / mv_std)
+            mv_max = float(np.max(np.abs(mv_clean)))
+            mv_work = mv_clean / mv_max if mv_max > 1e100 else mv_clean
+            mv_std = float(np.std(mv_work))
+            mv_thresh = 1e-12 / mv_max if mv_max > 1e100 else 1e-12
+            if np.isfinite(mv_std) and mv_std > mv_thresh:
+                cols.append((mv_work - float(np.mean(mv_work))) / mv_std)
 
     if industry_labels is not None and len(industry_labels) == n_stocks:
         clean_ind = ["" if (x is None or (not isinstance(x, str) and bool(pd.isna(x)))) else str(x).strip() for x in industry_labels]
@@ -196,16 +206,15 @@ def ledoit_wolf_shrinkage_dual(standardized_mat: np.ndarray) -> tuple[np.ndarray
     if n_days < 3 or n_stocks < 2:
         return np.eye(n_stocks, dtype=np.float64), 1.0
 
-    if not np.all(np.isfinite(z_mat)):
-        z_mat = np.where(np.isfinite(z_mat), z_mat, 0.0)
-    max_abs = float(np.max(np.abs(z_mat)))
+    z_clean = np.where(np.isfinite(z_mat), z_mat, 0.0).astype(np.float64)
+    max_abs = float(np.max(np.abs(z_clean)))
     if max_abs <= 1e-12:
         return np.eye(n_stocks, dtype=np.float64), 1.0
     if max_abs > 1e70:
-        z_mat = z_mat / max_abs
+        z_clean = z_clean / max_abs
 
     # Sample correlation matrix S = (1/T) Z^T Z
-    S = (z_mat.T @ z_mat) / float(n_days)
+    S = (z_clean.T @ z_clean) / float(n_days)
     S = 0.5 * (S + S.T)
     np.fill_diagonal(S, 1.0)
 
@@ -217,10 +226,9 @@ def ledoit_wolf_shrinkage_dual(standardized_mat: np.ndarray) -> tuple[np.ndarray
         return np.eye(n_stocks, dtype=np.float64), 1.0
 
     # Dual-matrix identity for sum_{i,j} Var(z_ti * z_tj) / T:
-    # Let G = Z Z^T (T x T). Then sum_{i,j} (sum_t (z_ti z_tj)^2) = sum_t (sum_i z_ti^2)^2
-    # Wait: sum_{i,j} z_ti^2 z_tj^2 = (sum_i z_ti^2)^2 = diag(G)^2!
-    row_sq_sums = np.sum(z_mat ** 2, axis=1)  # (T,)
-    pi_sum = float(np.sum(row_sq_sums ** 2) / float(n_days ** 2) - np.sum(S ** 2) / float(n_days))
+    row_sq_sums = np.sum(z_clean ** 2, axis=1)  # (T,)
+    with np.errstate(over="ignore", invalid="ignore"):
+        pi_sum = float(np.sum(row_sq_sums ** 2) / float(n_days ** 2) - np.sum(S ** 2) / float(n_days))
     delta = float(np.clip(pi_sum / gamma, 0.0, 1.0)) if np.isfinite(pi_sum) else 0.20
 
     shrunk = (1.0 - delta) * S + delta * np.eye(n_stocks, dtype=np.float64)
@@ -465,10 +473,14 @@ class DeterministicStockClusterer:
             )
         # Internal hysteresis migration tracker: sym -> (proposed_cid, consecutive_count)
         self._pending_migrations: dict[str, tuple[str, int]] = {}
+        self._last_asof_date: pd.Timestamp | None = None
+        self._pre_last_pending_migrations: dict[str, tuple[str, int]] = {}
 
     def reset_hysteresis(self) -> None:
         """Clear pending cluster migration counters."""
         self._pending_migrations.clear()
+        self._last_asof_date = None
+        self._pre_last_pending_migrations.clear()
 
     def fit_asof(
         self,
@@ -482,11 +494,7 @@ class DeterministicStockClusterer:
         prev_cluster_map: Mapping[str, str] | None = None,
     ) -> StockClusterSnapshot:
         """Fit stock clusters using strictly causal data ``date <= asof_date``."""
-        ts = pd.Timestamp(asof_date)
-        if pd.isna(ts):
-            raise ValueError("asof_date must not be NaT")
-        if ts.tzinfo is not None:
-            raise ValueError("asof_date must be timezone-naive")
+        ts = validate_naive_timestamp(asof_date, "asof_date")
         reject_bool_numeric(returns_wide, "returns_wide")
         if market_returns is not None:
             reject_bool_numeric(market_returns, "market_returns")
@@ -501,13 +509,9 @@ class DeterministicStockClusterer:
                 n_unclustered_stocks=len(all_syms),
             )
 
+        validate_datetime_index(returns_wide.index, "returns_wide")
         idx = pd.to_datetime(returns_wide.index)
-        if idx.tz is not None:
-            raise ValueError("returns_wide must have a timezone-naive date index")
-        if idx.isna().any():
-            raise ValueError("returns_wide date index must not contain NaT values")
-        if idx.has_duplicates:
-            raise ValueError("returns_wide contains duplicate date index labels")
+        validate_datetime_index(idx, "returns_wide")
         if returns_wide.columns.astype(str).has_duplicates:
             raise ValueError("returns_wide contains duplicate symbol columns")
         causal_df = returns_wide.loc[idx <= ts].copy()
@@ -600,6 +604,14 @@ class DeterministicStockClusterer:
                 winsorize_mad=self.cfg.winsorize_mad,
             )
 
+        def _safe_nanmean(arr: np.ndarray, axis: int) -> np.ndarray:
+            fin_m = np.isfinite(arr)
+            cnt_m = fin_m.sum(axis=axis)
+            sum_m = np.where(fin_m, arr, 0.0).sum(axis=axis)
+            out_m = np.full(cnt_m.shape, np.nan, dtype=np.float64)
+            np.divide(sum_m, cnt_m, out=out_m, where=cnt_m > 0)
+            return out_m
+
         # Residualize against market return to isolate thematic/style co-movement
         if self.cfg.remove_market_beta:
             def _safe_row_nanmean(arr: np.ndarray) -> np.ndarray:
@@ -610,49 +622,55 @@ class DeterministicStockClusterer:
                 return out_mean
 
             if market_returns is not None and not market_returns.empty:
+                validate_datetime_index(market_returns.index, "market_returns")
                 mkt_clean = market_returns.copy()
                 mkt_clean.index = pd.to_datetime(mkt_clean.index)
-                if mkt_clean.index.tz is not None:
-                    raise ValueError("market_returns must have a timezone-naive date index")
-                if mkt_clean.index.isna().any():
-                    raise ValueError("market_returns date index must not contain NaT values")
-                if not mkt_clean.index.is_unique:
-                    mkt_clean = mkt_clean[~mkt_clean.index.duplicated(keep="last")]
+                validate_datetime_index(mkt_clean.index, "market_returns")
                 mkt_series = mkt_clean.reindex(window_df.index).astype(np.float64)
                 mkt = mkt_series.to_numpy(dtype=np.float64)
                 if np.isfinite(mkt).sum() < min_obs:
-                    mkt = _safe_row_nanmean(mat)
+                    mkt = _safe_nanmean(mat, axis=1)
             else:
-                mkt = _safe_row_nanmean(mat)
+                mkt = _safe_nanmean(mat, axis=1)
 
             mkt_finite = np.isfinite(mkt)
             if mkt_finite.sum() >= 10 and not is_constant_1d(mkt[mkt_finite]):
-                mkt_centered = np.where(mkt_finite, mkt - np.nanmean(mkt[mkt_finite]), 0.0)
-                mkt_var = float(np.sum(mkt_centered ** 2))
-                if np.isfinite(mkt_var) and mkt_var > 0.0:
-                    col_means = np.nanmean(mat, axis=0)
-                    centered = np.where(np.isfinite(mat), mat - col_means, 0.0)
-                    betas = (mkt_centered @ centered) / mkt_var
-                    mat = np.where(
-                        np.isfinite(mat),
-                        mat - np.outer(mkt_centered, betas),
-                        np.nan,
-                    )
+                mkt_centered = np.where(mkt_finite, mkt - float(np.mean(mkt[mkt_finite])), 0.0)
+                mkt_scale = float(np.max(np.abs(mkt_centered)))
+                if mkt_scale > 0.0:
+                    mkt_unit = mkt_centered / mkt_scale
+                    mkt_var_u = float(np.sum(mkt_unit ** 2))
+                    if np.isfinite(mkt_var_u) and mkt_var_u > 0.0:
+                        col_means = np.nan_to_num(_safe_nanmean(mat, axis=0), nan=0.0)
+                        centered = np.where(np.isfinite(mat), mat - col_means, 0.0)
+                        col_scales = np.max(np.abs(centered), axis=0)
+                        safe_cs = np.where(col_scales > 1e100, col_scales, 1.0)
+                        centered_s = centered / safe_cs
+                        betas_u = ((mkt_unit @ centered_s) / mkt_var_u) * safe_cs
+                        mat = np.where(
+                            np.isfinite(mat),
+                            mat - np.outer(mkt_unit, betas_u),
+                            np.nan,
+                        )
 
         # Demean and fill residual NaNs with 0.0 for correlation computation
-        col_means = np.nanmean(mat, axis=0)
+        col_means = np.nan_to_num(_safe_nanmean(mat, axis=0), nan=0.0)
         centered = np.where(np.isfinite(mat), mat - col_means, 0.0)
+        col_max = np.max(np.abs(centered), axis=0)
+        col_rescale = np.where(col_max > 1e100, col_max, 1.0)
+        centered_safe = centered / col_rescale
 
         lw_delta: float | None = None
         if self.cfg.use_ledoit_wolf:
-            col_stds = np.std(centered, axis=0, ddof=0)
-            safe_stds = np.where(np.isfinite(col_stds) & (col_stds > 1e-12), col_stds, 1.0)
-            standardized = centered / safe_stds
+            col_stds = np.std(centered_safe, axis=0, ddof=0)
+            std_thresh = np.where(col_max > 1e100, 1e-12 / col_rescale, 1e-12)
+            safe_stds = np.where(np.isfinite(col_stds) & (col_stds > std_thresh), col_stds, 1.0)
+            standardized = centered_safe / safe_stds
             corr_shrunk, lw_delta = ledoit_wolf_shrinkage_dual(standardized)
         else:
-            norms = np.linalg.norm(centered, axis=0)
+            norms = np.linalg.norm(centered_safe, axis=0)
             safe_norms = np.where(np.isfinite(norms) & (norms > 0.0), norms, 1.0)
-            normed = centered / safe_norms
+            normed = centered_safe / safe_norms
 
             corr = normed.T @ normed
             corr = 0.5 * (corr + corr.T)
@@ -684,7 +702,7 @@ class DeterministicStockClusterer:
             )
 
         canonical = _canonicalize_cluster_labels(clustered_syms, raw_labels)
-        cluster_map: dict[str, str] = dict(canonical)
+        cluster_map = dict(canonical)
         for s in unclustered_syms:
             cluster_map[s] = UNCLUSTERED_LABEL
 
@@ -692,6 +710,11 @@ class DeterministicStockClusterer:
         ari_val: float | None = None
         aligned = False
         if prev_cluster_map is not None:
+            if self._last_asof_date == ts:
+                self._pending_migrations = dict(self._pre_last_pending_migrations)
+            else:
+                self._last_asof_date = ts
+                self._pre_last_pending_migrations = dict(self._pending_migrations)
             cluster_map = align_clusters_hungarian(
                 prev_cluster_map,
                 cluster_map,
@@ -732,7 +755,23 @@ class DeterministicStockClusterer:
 
         # Compute trailing volatility per cluster and split into 2 deterministic meta-clusters
         vol_sub = finite_sub[clustered_syms].iloc[-self.cfg.vol_window_days :]
-        sym_vols = vol_sub.std(axis=0, ddof=1).fillna(0.0)
+        vol_vals = vol_sub.to_numpy(dtype=np.float64)
+        vol_fin = np.where(np.isfinite(vol_vals), vol_vals, np.nan)
+        sym_vol_dict: dict[str, float] = {}
+        for j, sym in enumerate(vol_sub.columns):
+            col_v = vol_fin[:, j]
+            col_v = col_v[np.isfinite(col_v)]
+            if col_v.size < 2:
+                sym_vol_dict[sym] = 0.0
+                continue
+            c_max = float(np.max(np.abs(col_v)))
+            if c_max == 0.0:
+                sym_vol_dict[sym] = 0.0
+            elif c_max > 1e100:
+                sym_vol_dict[sym] = float(np.std(col_v / c_max, ddof=1)) * c_max
+            else:
+                sym_vol_dict[sym] = float(np.std(col_v, ddof=1))
+        sym_vols = pd.Series(sym_vol_dict, dtype=np.float64)
 
         cluster_members: dict[str, list[str]] = {}
         for s in clustered_syms:
@@ -793,6 +832,7 @@ def neutralize_by_group(
     Groups smaller than ``min_group_size`` or labeled ``C_UNCLUSTERED`` fall back
     to global cross-sectional rank-zscores so small/outlier groups are not distorted.
     """
+    reject_bool_numeric(factor_frame, "factor_frame")
     if factor_frame.empty:
         return factor_frame.copy()
 

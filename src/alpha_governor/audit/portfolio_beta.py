@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .._validation import reject_bool_numeric, require_float
+from .._validation import reject_bool_numeric, require_float, validate_datetime_index
 
 
 @dataclass(frozen=True)
@@ -48,16 +48,8 @@ def audit_portfolio_beta_exposure(
     reject_bool_numeric(bench_returns, "bench_returns")
 
     if isinstance(port_returns, pd.Series) and isinstance(bench_returns, pd.Series):
-        for _sname, _ser in (("port_returns", port_returns), ("bench_returns", bench_returns)):
-            if isinstance(_ser.index, pd.DatetimeIndex):
-                if _ser.index.tz is not None:
-                    raise ValueError(f"{_sname} must have a timezone-naive date index.")
-                if _ser.index.isna().any():
-                    raise ValueError(f"{_sname} date index must not contain NaT values.")
-        if port_returns.index.has_duplicates:
-            raise ValueError("port_returns index must not contain duplicate labels.")
-        if bench_returns.index.has_duplicates:
-            raise ValueError("bench_returns index must not contain duplicate labels.")
+        validate_datetime_index(port_returns.index, "port_returns")
+        validate_datetime_index(bench_returns.index, "bench_returns")
         common_idx = port_returns.index.intersection(bench_returns.index).sort_values()
         pr = port_returns.reindex(common_idx).to_numpy(dtype=np.float64)
         br = bench_returns.reindex(common_idx).to_numpy(dtype=np.float64)
@@ -119,24 +111,57 @@ def audit_portfolio_beta_exposure(
     ex = pr - br
     log_nav = np.cumsum(np.log1p(np.clip(pr, -0.95, 5.0)))
     log_ex_nav = np.cumsum(np.log1p(np.clip(ex, -0.95, 5.0)))
-    cagr = float(np.expm1(min(float(log_nav[-1]) * (periods_per_year / n), 700.0)))
-    ex_cagr = float(np.expm1(min(float(log_ex_nav[-1]) * (periods_per_year / n), 700.0)))
-    std_p = _safe_std(pr)
-    std_e = _safe_std(ex)
-    sharpe = float(np.mean(pr) / std_p * np.sqrt(periods_per_year)) if std_p > 1e-12 else 0.0
-    ir = float(np.mean(ex) / std_e * np.sqrt(periods_per_year)) if std_e > 1e-12 else 0.0
+    cagr = float(np.expm1(np.clip(log_nav[-1] * (periods_per_year / n), -700.0, 700.0)))
+    ex_cagr = float(np.expm1(np.clip(log_ex_nav[-1] * (periods_per_year / n), -700.0, 700.0)))
+
+    def _safe_mean_over_std(arr: np.ndarray) -> float:
+        max_a = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if max_a == 0.0:
+            return 0.0
+        work = arr / max_a if max_a > 1e100 else arr
+        std_w = float(np.std(work, ddof=1))
+        thresh = 1e-12 / max_a if max_a > 1e100 else 1e-12
+        if not np.isfinite(std_w) or std_w <= thresh:
+            return 0.0
+        return float(np.mean(work) / std_w)
+
+    def _safe_ols_beta(y_arr: np.ndarray, x_arr: np.ndarray, default: float) -> float:
+        max_x = float(np.max(np.abs(x_arr))) if x_arr.size else 0.0
+        max_y = float(np.max(np.abs(y_arr))) if y_arr.size else 0.0
+        if max_x == 0.0:
+            return default
+        sx = max_x if max_x > 1e100 else 1.0
+        sy = max_y if max_y > 1e100 else 1.0
+        xs = x_arr / sx
+        ys = y_arr / sy
+        var_xs = float(np.var(xs, ddof=1))
+        var_thresh = 1e-12 / (sx * sx) if sx > 1.0 else 1e-12
+        if not np.isfinite(var_xs) or var_xs <= var_thresh:
+            return default
+        cov_xy = float(np.cov(ys, xs, ddof=1)[0, 1])
+        ratio = cov_xy / var_xs
+        if sx == sy:
+            return float(ratio) if np.isfinite(ratio) else default
+        with np.errstate(over="ignore", invalid="ignore"):
+            b = float(ratio * (sy / sx))
+        return b if np.isfinite(b) else default
+
+    sharpe = float(_safe_mean_over_std(pr) * np.sqrt(periods_per_year))
+    ir = float(_safe_mean_over_std(ex) * np.sqrt(periods_per_year))
     mdd = float(np.min(np.expm1(log_nav - np.maximum.accumulate(log_nav))))
     ex_mdd = float(np.min(np.expm1(log_ex_nav - np.maximum.accumulate(log_ex_nav))))
     calmar = float(cagr / abs(mdd)) if abs(mdd) > 1e-9 else 0.0
 
-    beta = _safe_beta(pr, br, fallback=1.0)
+    beta = _safe_ols_beta(pr, br, default=1.0)
     dn_mask = br < 0.0
     dn_beta = (
-        _safe_beta(pr[dn_mask], br[dn_mask], fallback=beta)
+        _safe_ols_beta(pr[dn_mask], br[dn_mask], default=beta)
         if int(dn_mask.sum()) > 10
         else beta
     )
-    jensen_alpha = float((np.mean(pr) - beta * np.mean(br)) * periods_per_year)
+    with np.errstate(over="ignore", invalid="ignore"):
+        jensen_raw = float((np.mean(pr) - beta * np.mean(br)) * periods_per_year)
+    jensen_alpha = jensen_raw if np.isfinite(jensen_raw) else 0.0
 
     warns: list[str] = []
     if beta > max_beta:

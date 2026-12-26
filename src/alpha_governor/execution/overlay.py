@@ -93,6 +93,7 @@ class ExecutionOverlay1d:
         if sf01_scores is None or sf01_scores.empty:
             return adjusted, set()
 
+        reject_bool_numeric(sf01_scores, "sf01_scores")
         held = self._extract_held_set(existing_holdings)
         vetoed = self.get_vetoed_candidates(sf01_scores, held)
 
@@ -103,26 +104,36 @@ class ExecutionOverlay1d:
 
         # Scale SF01 adjustment to base_alpha dispersion so held vs new stay comparable.
         base_valid = adjusted[np.isfinite(adjusted)]
-        if len(base_valid) <= 1 or is_constant_1d(base_valid.to_numpy(dtype=np.float64)):
+        base_arr = base_valid.to_numpy(dtype=np.float64)
+        if base_arr.size <= 1 or is_constant_1d(base_arr):
             base_std = 1.0
         else:
-            base_std = float(base_valid.std(ddof=0))
+            b_max = float(np.max(np.abs(base_arr)))
+            if b_max > 1e100:
+                base_std = float(np.std(base_arr / b_max, ddof=0)) * b_max
+            else:
+                base_std = float(np.std(base_arr, ddof=0))
             if not math.isfinite(base_std) or base_std <= 0.0:
                 base_std = 1.0
 
         # Centered percentile rank in [-1, +1] acts as a bounded, outlier-safe tie-breaker.
         sf01_centered = (valid_sf01.rank(pct=True, method="average") - 0.5) * 2.0
 
+        fmax = float(np.finfo(np.float64).max)
         for sym in adjusted.index:
             if sym in held:
                 continue
             if sym in vetoed:
                 adjusted.loc[sym] = np.nan
             elif sym in sf01_centered.index and math.isfinite(float(adjusted.loc[sym])):
-                adjusted.loc[sym] = (
-                    float(adjusted.loc[sym])
-                    + self.overlay_weight * base_std * float(sf01_centered.loc[sym])
-                )
+                base_val = float(adjusted.loc[sym])
+                delta = self.overlay_weight * base_std * float(sf01_centered.loc[sym])
+                if not math.isfinite(delta):
+                    delta = math.copysign(fmax, delta) if not math.isnan(delta) else 0.0
+                cand = base_val + delta
+                if not math.isfinite(cand):
+                    cand = fmax if (base_val >= 0.0 and delta >= 0.0) else -fmax
+                adjusted.loc[sym] = cand
 
         return adjusted, vetoed
 
@@ -215,16 +226,22 @@ class ExecutionOverlay1d:
         # 3. Combine locked positions and tradable targets within total capital <= 1.0.
         locked_total = sum(locked_weights.values())
         available_budget = max(0.0, 1.0 - locked_total)
-        tradable_total = sum(tradable_targets.values())
 
         executed: dict[str, float] = dict(locked_weights)
-        if tradable_total > 1e-12 and available_budget > 1e-12:
-            if tradable_total > available_budget:
-                scale = available_budget / tradable_total
+        if tradable_targets and available_budget > 1e-12:
+            max_t = max(tradable_targets.values())
+            if max_t > 1e100:
+                scaled_t = {sym: w / max_t for sym, w in tradable_targets.items()}
+                scaled_sum = sum(scaled_t.values())
+                if scaled_sum > 0.0:
+                    for sym, sw in scaled_t.items():
+                        executed[sym] = sw * (available_budget / scaled_sum)
             else:
-                scale = 1.0
-            for sym, w in tradable_targets.items():
-                executed[sym] = w * scale
+                tradable_total = sum(tradable_targets.values())
+                if tradable_total > 1e-12:
+                    scale = available_budget / tradable_total if tradable_total > available_budget else 1.0
+                    for sym, w in tradable_targets.items():
+                        executed[sym] = w * scale
 
         return {sym: float(w) for sym, w in executed.items() if w > 1e-12}
 

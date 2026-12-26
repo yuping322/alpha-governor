@@ -19,6 +19,8 @@ from .._validation import (
     require_float,
     require_int,
     require_unique_str_index,
+    validate_datetime_index,
+    validate_naive_timestamp,
 )
 from .weights import apply_crowding_discount
 
@@ -131,8 +133,10 @@ def compute_cross_sectional_crowding_raw(
             out[col] = np.nan
             continue
         k = max(2, int(np.ceil(len(s) * c.top_pct)))
-        order = s.sort_values(ascending=False, kind="mergesort")
-        top_syms = list(order.index[:k].astype(str))
+        s_str = s.copy()
+        s_str.index = s_str.index.astype(str)
+        order = s_str.sort_index(kind="mergesort").sort_values(ascending=False, kind="mergesort")
+        top_syms = list(order.index[:k])
 
         weighted_sum = 0.0
         weight_total = 0.0
@@ -188,18 +192,10 @@ def compute_causal_crowding_percentile(
     if raw_history.empty or not cols:
         return pd.Series(dtype=np.float64)
 
-    ts = pd.Timestamp(asof_date)
-    if pd.isna(ts):
-        raise ValueError("asof_date must not be NaT")
-    if ts.tzinfo is not None:
-        raise ValueError("asof_date must be timezone-naive")
+    ts = validate_naive_timestamp(asof_date, "asof_date")
+    validate_datetime_index(raw_history.index, "raw_history")
     idx = pd.to_datetime(raw_history.index)
-    if idx.tz is not None:
-        raise ValueError("raw_history must have a timezone-naive date index")
-    if idx.isna().any():
-        raise ValueError("raw_history date index must not contain NaT values")
-    if idx.has_duplicates:
-        raise ValueError("raw_history index must not contain duplicate dates")
+    validate_datetime_index(idx, "raw_history")
     order = np.argsort(idx.to_numpy(), kind="mergesort")
     sorted_hist = raw_history.iloc[order]
     sorted_idx = idx[order]

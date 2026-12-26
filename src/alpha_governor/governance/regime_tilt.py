@@ -234,6 +234,9 @@ class BoundedRegimeTilter:
         if not pos_weights:
             return {}
 
+        max_pos = max(pos_weights.values())
+        if max_pos > 1e100:
+            pos_weights = {k: v / max_pos for k, v in pos_weights.items()}
         tot_base = sum(pos_weights.values())
         use_four_axis = regime is not None and regime.has_four_axis_state
 
@@ -276,7 +279,9 @@ class BoundedRegimeTilter:
             meta = factor_meta.get(fid) if factor_meta is not None else None
             raw_aff = float(meta.regime_affinity) if meta is not None else 0.0
             affinity = float(np.clip(raw_aff, -1.0, 1.0)) if np.isfinite(raw_aff) else 0.0
-            target_regs = getattr(meta, "target_regimes", frozenset()) if meta is not None else frozenset()
+            target_regs: frozenset[str] = (
+                getattr(meta, "target_regimes", frozenset()) if meta is not None else frozenset()
+            )
 
             if affinity == 0.0 and not target_regs:
                 mult = 1.0
