@@ -514,18 +514,21 @@ def load_factor_metas_from_manifest(
                 )
 
         raw_targets = entry.get("target_regimes")
-        if raw_targets is None:
+        if "target_regimes" not in entry:
             target_regimes = frozenset()
-        elif isinstance(raw_targets, (str, bytes)) or not isinstance(raw_targets, Collection):
+        elif not isinstance(raw_targets, list):
             raise TypeError(f"Factor {fid!r} target_regimes must be a list/collection")
         else:
             cleaned_targets: list[str] = []
             for r in raw_targets:
                 if not isinstance(r, str):
                     raise TypeError(f"Factor {fid!r} target_regimes entries must be str; got {r!r}")
-                if r.strip():
-                    cleaned_targets.append(r.strip().upper())
+                if not r.strip():
+                    raise ValueError(f"Factor {fid!r} target_regimes entries must be non-empty")
+                cleaned_targets.append(r.strip().upper())
             target_regimes = frozenset(cleaned_targets)
+        if route == "CONDITIONAL_REGIME" and not target_regimes:
+            raise ValueError(f"Factor {fid!r} requires non-empty target_regimes")
 
         cond_icir = entry.get("conditional_icir_by_regime")
         if cond_icir is not None and not isinstance(cond_icir, Mapping):

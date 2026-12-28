@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .weights import apply_crowding_discount
 from .._validation import (
     reject_bool_numeric,
     require_float,
@@ -205,7 +206,6 @@ def compute_causal_crowding_percentile(
     return pd.Series(pcts, index=cols, dtype=np.float64)
 
 
-from .weights import apply_crowding_discount
 
 __all__ = [
     "CrowdingConfig",

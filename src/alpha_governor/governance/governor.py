@@ -231,9 +231,16 @@ class UnifiedAlphaGovernor:
     # Shared governance helpers
     # ------------------------------------------------------------------
 
-    def _is_alpha_ranking_eligible(self, fid: str) -> bool:
+    def _is_alpha_ranking_eligible(self, fid: str, regime: RegimeState | None) -> bool:
         meta = self.factor_meta.get(fid)
         if meta is not None:
+            # Conditional factors need contemporaneous state. With a known
+            # regime the existing tilter still controls off-regime damping.
+            if meta.route == "CONDITIONAL_REGIME" and (
+                not meta.gate6_pass or not meta.target_regimes or regime is None
+                or not regime.has_four_axis_state
+            ):
+                return False
             if meta.route not in _ALPHA_RANKING_ROUTES:
                 return False
             if (
@@ -332,7 +339,7 @@ class UnifiedAlphaGovernor:
         for fid, wt in self.base_weights.items():
             if fid not in avail_set or wt <= 0.0:
                 continue
-            if not self._is_alpha_ranking_eligible(fid):
+            if not self._is_alpha_ranking_eligible(fid, regime):
                 continue
             eligible[fid] = wt
 
@@ -494,12 +501,14 @@ class UnifiedAlphaGovernor:
         active_ids: Sequence[str] | None = None,
         meta_long_ex_dfs: Mapping[str, pd.DataFrame] | None = None,
         meta_veto_ex_dfs: Mapping[str, pd.DataFrame] | None = None,
+        *,
+        regime: RegimeState | None = None,
     ) -> tuple[pd.Series, pd.Series, dict[str, tuple[pd.Series, pd.Series]]]:
         """Compute strictly causal shrunk-IR weights with crowding discount and optional meta-clusters."""
         t = require_int(t, "t")
         reject_bool_numeric(long_ex_df, "long_ex_df")
         reject_bool_numeric(veto_ex_df, "veto_ex_df")
-        alpha_candidates = [fid for fid in self.factor_ids if self._is_alpha_ranking_eligible(fid)]
+        alpha_candidates = [fid for fid in self.factor_ids if self._is_alpha_ranking_eligible(fid, regime)]
         live_ids = self._resolve_active_ids(
             asof_date=t,
             candidate_ids=alpha_candidates,
@@ -665,7 +674,7 @@ class UnifiedAlphaGovernor:
             raw_w = {
                 k: v
                 for k, v in clean_w.items()
-                if k in alpha_inputs and self._is_alpha_ranking_eligible(k)
+                if k in alpha_inputs and self._is_alpha_ranking_eligible(k, regime)
             }
             tot = sum(raw_w.values())
             used_weights = {k: v / tot for k, v in raw_w.items()} if tot > 1e-12 else {}

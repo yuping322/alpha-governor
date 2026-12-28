@@ -172,6 +172,24 @@ def test_conditional_regime_manifest_and_tilter() -> None:
     reg_off = RegimeState(breadth_z=-1.8, size_spread_z=-1.2, concentration_z=1.5, vol_ts_z=1.8, label="STRESS")
     w_on = gov.compute_static_prior_weights(["f_main", "f_ro", "f_rf"], regime=reg_on)
     w_off = gov.compute_static_prior_weights(["f_main", "f_ro", "f_rf"], regime=reg_off)
+    # Without actual state, neither the static nor explicit-weight path
+    # may silently treat a conditional factor like a main-pool signal.
+    for missing in (None, RegimeState()):
+        assert gov.compute_static_prior_weights(
+            ["f_main", "f_ro", "f_rf"], regime=missing
+        ).to_dict() == {"f_main": 1.0}
+        panel = {"f_main": pd.Series({"a": 0.5, "b": 1.5}), "f_ro": pd.Series({"a": 1.0, "b": -1.0})}
+        _, weights, _ = gov.score_cross_section(panel, weights={"f_main": 0.4, "f_ro": 0.6}, regime=missing)
+        assert weights == {"f_main": 1.0}
+    # Warm-up must apply the same evidence check before normalizing weights.
+    empty = pd.DataFrame(columns=["f_main", "f_ro", "f_rf"], dtype=float)
+    with pytest.warns(UserWarning, match="warmup"):
+        without_state, _, _ = gov.compute_causal_weights(0, [], empty, empty)
+    assert without_state["f_main"] == 1.0
+    assert without_state["f_ro"] == without_state["f_rf"] == 0.0
+    with pytest.warns(UserWarning, match="warmup"):
+        with_state, _, _ = gov.compute_causal_weights(0, [], empty, empty, regime=reg_on)
+    assert with_state["f_ro"] > 0.0
     assert w_on["f_ro"] > w_on["f_rf"]
     assert w_off["f_rf"] > w_off["f_ro"]
 
