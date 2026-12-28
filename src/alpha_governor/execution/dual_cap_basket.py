@@ -85,7 +85,7 @@ def _sanitize_holdings(holdings: Mapping[str, float] | None) -> dict[str, float]
         return {}
     clean: dict[str, float] = {}
     for sym, w in holdings.items():
-        if w is None or isinstance(w, bool):
+        if w is None or isinstance(w, (bool, np.bool_)):
             continue
         fw = float(w)
         if math.isfinite(fw) and fw > 1e-12:
@@ -251,7 +251,9 @@ def _compute_raw_weights(
         shifted = vals - min_val + 0.01 if min_val < 0.01 else vals
         mean_val = float(np.mean(shifted))
         scaled = shifted / (mean_val if mean_val > 1e-12 else 1.0)
-        return np.power(np.maximum(scaled, 1e-6), score_tilt)
+        log_w = score_tilt * np.log(np.maximum(scaled, 1e-6))
+        log_w = log_w - float(np.max(log_w))
+        return np.exp(log_w)
 
     return np.full(n, 1.0 / n, dtype=np.float64)
 
@@ -466,9 +468,24 @@ def build_dual_cap_buffered_basket(
         final_w = np.where(np.isfinite(raw_w) & (raw_w > 0.0), raw_w, 0.0)
         tot = float(final_w.sum())
         final_w = np.full(len(selected), 1.0 / len(selected), dtype=np.float64) if tot <= 1e-12 else final_w / tot
-        for _ in range(15):
-            final_w = np.minimum(final_w, eff_max_w)
-            final_w /= max(float(final_w.sum()), 1e-12)
+        for _ in range(len(selected) + 1):
+            over = final_w > eff_max_w + 1e-12
+            if not np.any(over):
+                break
+            excess = float(np.sum(final_w[over] - eff_max_w))
+            final_w = np.where(over, eff_max_w, final_w)
+            free = final_w < eff_max_w - 1e-12
+            if not np.any(free) or excess <= 1e-15:
+                break
+            free_sum = float(np.sum(final_w[free]))
+            if free_sum > 1e-12:
+                final_w[free] += excess * (final_w[free] / free_sum)
+            else:
+                final_w[free] += excess / float(np.sum(free))
+        final_w = np.minimum(final_w, eff_max_w)
+        tot_final = float(final_w.sum())
+        if tot_final > 1e-12 and abs(tot_final - 1.0) > 1e-9:
+            final_w /= tot_final
 
     return {sym: float(final_w[i]) for i, sym in enumerate(selected) if float(final_w[i]) > 1e-12}
 

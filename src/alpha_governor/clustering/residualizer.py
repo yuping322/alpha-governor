@@ -92,7 +92,7 @@ class WardClusterResidualizer:
         fallback: list[str] = []
         for sym in valid.index:
             cid = cluster_map.get(str(sym))
-            if cid is None or str(cid).strip() in ("", UNCLUSTERED_LABEL):
+            if cid is None or pd.isna(cid) or str(cid).strip() in ("", UNCLUSTERED_LABEL):
                 fallback.append(str(sym))
             else:
                 groups.setdefault(cid, []).append(str(sym))
@@ -139,6 +139,12 @@ class WardClusterResidualizer:
         """
         reject_bool_numeric(factor_panel, "factor_panel")
         reject_bool_numeric(returns_panel, "returns_panel")
+        for _name, _panel in (("factor_panel", factor_panel), ("returns_panel", returns_panel)):
+            if isinstance(_panel.index, pd.DatetimeIndex):
+                if _panel.index.tz is not None:
+                    raise ValueError(f"{_name} must have a timezone-naive date index")
+                if _panel.index.isna().any():
+                    raise ValueError(f"{_name} date index must not contain NaT values")
         if factor_panel.index.has_duplicates:
             raise ValueError("factor_panel contains duplicate date index labels")
         if factor_panel.columns.astype(str).has_duplicates:
@@ -153,7 +159,7 @@ class WardClusterResidualizer:
                 elig = [
                     str(s)
                     for s, ok in zip(factor_panel.columns, aligned_mask.to_numpy())
-                    if bool(ok) and s in returns_panel.columns
+                    if not pd.isna(ok) and bool(ok) and s in returns_panel.columns
                 ]
             else:
                 numeric_row = pd.to_numeric(row, errors="coerce").astype(np.float64)

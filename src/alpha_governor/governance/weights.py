@@ -269,7 +269,11 @@ def cluster_capped_weights(
     clusters: dict[str, list[str]] = {}
     for f, c in cluster_map.items():
         if f in raw:
-            clusters.setdefault(c, []).append(f)
+            if c is None or (not isinstance(c, str) and bool(pd.isna(c))) or not str(c).strip():
+                cid = "C_UNCLUSTERED"
+            else:
+                cid = str(c).strip()
+            clusters.setdefault(cid, []).append(f)
 
     n_clusters = len(clusters)
     if n_clusters * max_cluster_weight < 1.0 - 1e-9:
@@ -476,14 +480,14 @@ def build_static9_invvol_ir_weights(
         raw = np.ones(len(ids), dtype=np.float64)
     raw /= raw.sum()
     eff_cap = max(max_single_weight, 1.0 / len(ids))
-    for _ in range(15):
+    for _ in range(len(ids) + 1):
         over = raw > eff_cap + 1e-12
         if not np.any(over):
             break
         excess = float(np.sum(raw[over] - eff_cap))
         raw[over] = eff_cap
-        under = ~over
-        if not np.any(under):
+        under = raw < eff_cap - 1e-12
+        if not np.any(under) or excess <= 1e-15:
             break
         denom = float(raw[under].sum())
         if denom > 1e-12:
@@ -756,7 +760,7 @@ def compute_endogenous_weights(
     pos = {
         str(k): float(v)
         for k, v in base_weights.items()
-        if not isinstance(v, bool) and np.isfinite(float(v)) and float(v) > 0.0
+        if v is not None and not isinstance(v, (bool, np.bool_)) and np.isfinite(float(v)) and float(v) > 0.0
     }
     if not pos:
         return {}
@@ -771,7 +775,7 @@ def compute_endogenous_weights(
         if not mapping or key not in mapping:
             return default
         raw_val = mapping[key]
-        if raw_val is None or isinstance(raw_val, bool):
+        if raw_val is None or isinstance(raw_val, (bool, np.bool_)):
             return default
         fv = float(raw_val)
         if not np.isfinite(fv) or (positive_only and fv <= 0.0):
@@ -821,7 +825,7 @@ def compute_endogenous_weights(
     prev_clean: dict[str, float] = {}
     for k in target:
         raw_p = prev_weights.get(k, 0.0)
-        if not isinstance(raw_p, bool) and np.isfinite(float(raw_p)) and float(raw_p) > 0.0:
+        if raw_p is not None and not isinstance(raw_p, (bool, np.bool_)) and np.isfinite(float(raw_p)) and float(raw_p) > 0.0:
             prev_clean[k] = float(raw_p)
         else:
             prev_clean[k] = 0.0

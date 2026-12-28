@@ -229,7 +229,7 @@ class BoundedRegimeTilter:
         pos_weights = {
             str(k): float(v)
             for k, v in base_weights.items()
-            if not isinstance(v, bool) and np.isfinite(float(v)) and float(v) > 0.0
+            if v is not None and not isinstance(v, (bool, np.bool_)) and np.isfinite(float(v)) and float(v) > 0.0
         }
         if not pos_weights:
             return {}

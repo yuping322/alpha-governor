@@ -14,13 +14,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .weights import apply_crowding_discount
 from .._validation import (
     reject_bool_numeric,
     require_float,
     require_int,
     require_unique_str_index,
 )
+from .weights import apply_crowding_discount
 
 
 @dataclass(frozen=True)
@@ -154,7 +154,13 @@ def compute_cross_sectional_crowding_raw(
                 weight_total += c.valuation_weight
 
         if cluster_map is not None:
-            top_clusters = [str(cluster_map.get(sym, "C_UNCLUSTERED")) for sym in top_syms]
+            top_clusters = []
+            for sym in top_syms:
+                raw_cid = cluster_map.get(sym, "C_UNCLUSTERED")
+                if raw_cid is None or pd.isna(raw_cid) or not str(raw_cid).strip():
+                    top_clusters.append("C_UNCLUSTERED")
+                else:
+                    top_clusters.append(str(raw_cid).strip())
             hhi = _normalized_hhi(top_clusters)
             weighted_sum += c.cluster_hhi_weight * hhi
             weight_total += c.cluster_hhi_weight
@@ -183,7 +189,15 @@ def compute_causal_crowding_percentile(
         return pd.Series(dtype=np.float64)
 
     ts = pd.Timestamp(asof_date)
+    if pd.isna(ts):
+        raise ValueError("asof_date must not be NaT")
+    if ts.tzinfo is not None:
+        raise ValueError("asof_date must be timezone-naive")
     idx = pd.to_datetime(raw_history.index)
+    if idx.tz is not None:
+        raise ValueError("raw_history must have a timezone-naive date index")
+    if idx.isna().any():
+        raise ValueError("raw_history date index must not contain NaT values")
     if idx.has_duplicates:
         raise ValueError("raw_history index must not contain duplicate dates")
     order = np.argsort(idx.to_numpy(), kind="mergesort")

@@ -601,6 +601,7 @@ class UnifiedAlphaGovernor:
             raw = gate_inputs.get(rule.factor_id)
             if raw is None or raw.empty:
                 continue
+            reject_bool_numeric(raw, f"gate_inputs[{rule.factor_id!r}]")
             raw_clean = require_unique_str_index(raw, f"gate_inputs[{rule.factor_id!r}]")
             s = pd.to_numeric(raw_clean, errors="coerce").reindex(idx)
             finite = s.notna() & np.isfinite(s.to_numpy(dtype=np.float64))
@@ -686,6 +687,7 @@ class UnifiedAlphaGovernor:
         # Assemble factor frame (applying FactorMeta.direction) & optional neutralization
         aligned_cols: dict[str, pd.Series] = {}
         for fid in sorted(used_weights.keys()):
+            reject_bool_numeric(alpha_inputs[fid], f"alpha_inputs[{fid!r}]")
             raw_s = require_unique_str_index(alpha_inputs[fid], f"alpha_inputs[{fid!r}]")
             meta = self.factor_meta.get(fid)
             sign = float(meta.direction) if meta is not None else 1.0

@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .._numerics import is_constant_1d
-from .._validation import require_float, require_unique_str_index
+from .._validation import reject_bool_numeric, require_float, require_unique_str_index
 
 
 class ExecutionOverlay1d:
@@ -48,7 +48,7 @@ class ExecutionOverlay1d:
             return {
                 str(sym)
                 for sym, w in existing_holdings.items()
-                if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
+                if w is not None and not isinstance(w, (bool, np.bool_)) and math.isfinite(float(w)) and float(w) > 1e-12
             }
         return {str(sym) for sym in existing_holdings}
 
@@ -61,6 +61,7 @@ class ExecutionOverlay1d:
         if sf01_scores is None or sf01_scores.empty or self.veto_bottom_pct <= 0.0:
             return set()
 
+        reject_bool_numeric(sf01_scores, "sf01_scores")
         scores = require_unique_str_index(sf01_scores, "sf01_scores")
         valid = scores.astype(float).replace([np.inf, -np.inf], np.nan).dropna()
         if valid.empty:
@@ -86,6 +87,7 @@ class ExecutionOverlay1d:
         Existing holdings keep their exact ``base_alpha`` scores untouched.
         Vetoed new buy candidates receive ``np.nan`` so the optimizer skips them.
         """
+        reject_bool_numeric(base_alpha, "base_alpha")
         adjusted = require_unique_str_index(base_alpha, "base_alpha").astype(float)
 
         if sf01_scores is None or sf01_scores.empty:
@@ -143,12 +145,12 @@ class ExecutionOverlay1d:
         current = {
             str(sym): float(w)
             for sym, w in (current_weights or {}).items()
-            if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
+            if w is not None and not isinstance(w, (bool, np.bool_)) and math.isfinite(float(w)) and float(w) > 1e-12
         }
         target = {
             str(sym): float(w)
             for sym, w in (target_weights or {}).items()
-            if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
+            if w is not None and not isinstance(w, (bool, np.bool_)) and math.isfinite(float(w)) and float(w) > 1e-12
         }
 
         mask = (
@@ -158,7 +160,10 @@ class ExecutionOverlay1d:
         )
 
         def _is_tradable(sym: str) -> bool:
-            return bool(mask.get(sym, False))
+            val = mask.get(sym, False)
+            if pd.isna(val):
+                return False
+            return bool(val)
 
         # Prune stale pending_exits that are no longer held.
         self.pending_exits.intersection_update(current.keys())
@@ -168,6 +173,7 @@ class ExecutionOverlay1d:
         # Prepare centered SF01 micro-adjustment for new buy candidates.
         sf01_centered: pd.Series = pd.Series(dtype=float)
         if sf01_scores is not None and not sf01_scores.empty:
+            reject_bool_numeric(sf01_scores, "sf01_scores")
             sf01 = require_unique_str_index(sf01_scores, "sf01_scores").astype(float)
             valid_sf01 = sf01.replace([np.inf, -np.inf], np.nan).dropna()
             if not valid_sf01.empty:
@@ -231,7 +237,7 @@ class ExecutionOverlay1d:
         updated = {
             str(sym): float(w)
             for sym, w in (current_weights or {}).items()
-            if w is not None and not isinstance(w, bool) and math.isfinite(float(w)) and float(w) > 1e-12
+            if w is not None and not isinstance(w, (bool, np.bool_)) and math.isfinite(float(w)) and float(w) > 1e-12
         }
         mask = (
             require_unique_str_index(tradable_mask, "tradable_mask")
@@ -243,7 +249,8 @@ class ExecutionOverlay1d:
         executed_exits: list[str] = []
 
         for sym in sorted(self.pending_exits):
-            if bool(mask.get(sym, False)):
+            val = mask.get(sym, False)
+            if not pd.isna(val) and bool(val):
                 updated.pop(sym, None)
                 executed_exits.append(sym)
 

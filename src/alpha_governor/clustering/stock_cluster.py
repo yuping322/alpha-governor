@@ -132,8 +132,11 @@ def residualize_returns_ols(
     """
     winsorize_mad = require_float(winsorize_mad, "winsorize_mad", min_value=0.0)
     reject_bool_numeric(returns_mat, "returns_mat")
-    n_days, n_stocks = returns_mat.shape
-    out = returns_mat.copy()
+    arr = np.asarray(returns_mat, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"returns_mat must be 2D; got shape {arr.shape}")
+    n_days, n_stocks = arr.shape
+    out = np.where(np.isfinite(arr), arr, np.nan)
 
     # Build static design matrix X (n_stocks x p)
     cols: list[np.ndarray] = [np.ones(n_stocks, dtype=np.float64)]
@@ -147,7 +150,7 @@ def residualize_returns_ols(
                 cols.append((mv_clean - float(np.mean(mv_clean))) / mv_std)
 
     if industry_labels is not None and len(industry_labels) == n_stocks:
-        clean_ind = [str(x).strip() if x is not None else "" for x in industry_labels]
+        clean_ind = ["" if (x is None or (not isinstance(x, str) and bool(pd.isna(x)))) else str(x).strip() for x in industry_labels]
         uniq = sorted({x for x in clean_ind if x})
         # Drop 1 reference dummy to avoid collinearity with intercept
         for lbl in uniq[1:]:
@@ -186,12 +189,23 @@ def ledoit_wolf_shrinkage_dual(standardized_mat: np.ndarray) -> tuple[np.ndarray
     without allocating intermediate ``N x N x T`` tensors.
     """
     reject_bool_numeric(standardized_mat, "standardized_mat")
-    n_days, n_stocks = standardized_mat.shape
+    z_mat = np.asarray(standardized_mat, dtype=np.float64)
+    if z_mat.ndim != 2:
+        raise ValueError(f"standardized_mat must be 2D; got shape {z_mat.shape}")
+    n_days, n_stocks = z_mat.shape
     if n_days < 3 or n_stocks < 2:
         return np.eye(n_stocks, dtype=np.float64), 1.0
 
+    if not np.all(np.isfinite(z_mat)):
+        z_mat = np.where(np.isfinite(z_mat), z_mat, 0.0)
+    max_abs = float(np.max(np.abs(z_mat)))
+    if max_abs <= 1e-12:
+        return np.eye(n_stocks, dtype=np.float64), 1.0
+    if max_abs > 1e70:
+        z_mat = z_mat / max_abs
+
     # Sample correlation matrix S = (1/T) Z^T Z
-    S = (standardized_mat.T @ standardized_mat) / float(n_days)
+    S = (z_mat.T @ z_mat) / float(n_days)
     S = 0.5 * (S + S.T)
     np.fill_diagonal(S, 1.0)
 
@@ -205,7 +219,7 @@ def ledoit_wolf_shrinkage_dual(standardized_mat: np.ndarray) -> tuple[np.ndarray
     # Dual-matrix identity for sum_{i,j} Var(z_ti * z_tj) / T:
     # Let G = Z Z^T (T x T). Then sum_{i,j} (sum_t (z_ti z_tj)^2) = sum_t (sum_i z_ti^2)^2
     # Wait: sum_{i,j} z_ti^2 z_tj^2 = (sum_i z_ti^2)^2 = diag(G)^2!
-    row_sq_sums = np.sum(standardized_mat ** 2, axis=1)  # (T,)
+    row_sq_sums = np.sum(z_mat ** 2, axis=1)  # (T,)
     pi_sum = float(np.sum(row_sq_sums ** 2) / float(n_days ** 2) - np.sum(S ** 2) / float(n_days))
     delta = float(np.clip(pi_sum / gamma, 0.0, 1.0)) if np.isfinite(pi_sum) else 0.20
 
@@ -221,17 +235,25 @@ def compute_adjusted_rand_index(
     map_b: Mapping[str, str],
 ) -> float:
     """Compute Adjusted Rand Index (ARI) between two cluster label mappings on common clustered symbols."""
+    def _norm_cid(val: object) -> str:
+        if val is None or (not isinstance(val, str) and bool(pd.isna(val))):
+            return UNCLUSTERED_LABEL
+        s_val = str(val).strip()
+        return s_val if s_val else UNCLUSTERED_LABEL
+
+    norm_a = {s: _norm_cid(v) for s, v in map_a.items()}
+    norm_b = {s: _norm_cid(v) for s, v in map_b.items()}
     common = sorted(
         s
-        for s in (set(map_a.keys()) & set(map_b.keys()))
-        if map_a[s] != UNCLUSTERED_LABEL and map_b[s] != UNCLUSTERED_LABEL
+        for s in (set(norm_a.keys()) & set(norm_b.keys()))
+        if norm_a[s] != UNCLUSTERED_LABEL and norm_b[s] != UNCLUSTERED_LABEL
     )
     n = len(common)
     if n < 2:
         return 1.0
 
-    la = [map_a[s] for s in common]
-    lb = [map_b[s] for s in common]
+    la = [norm_a[s] for s in common]
+    lb = [norm_b[s] for s in common]
     ua = {v: i for i, v in enumerate(sorted(set(la)))}
     ub = {v: i for i, v in enumerate(sorted(set(lb)))}
     cont = np.zeros((len(ua), len(ub)), dtype=np.float64)
@@ -265,18 +287,27 @@ def align_clusters_hungarian(
 ) -> dict[str, str]:
     """Align new cluster IDs to previous cluster IDs via Hungarian max-Jaccard matching."""
     min_jaccard = require_float(min_jaccard, "min_jaccard", min_value=0.0, max_value=1.0)
+    def _norm_cid(val: object) -> str:
+        if val is None or (not isinstance(val, str) and bool(pd.isna(val))):
+            return UNCLUSTERED_LABEL
+        s_val = str(val).strip()
+        return s_val if s_val else UNCLUSTERED_LABEL
+
+    clean_prev = {sym: _norm_cid(cid) for sym, cid in prev_map.items()}
+    clean_new = {sym: _norm_cid(cid) for sym, cid in new_map.items()}
+
     prev_groups: dict[str, set[str]] = {}
-    for sym, cid in prev_map.items():
+    for sym, cid in clean_prev.items():
         if cid != UNCLUSTERED_LABEL:
             prev_groups.setdefault(cid, set()).add(sym)
 
     new_groups: dict[str, set[str]] = {}
-    for sym, cid in new_map.items():
+    for sym, cid in clean_new.items():
         if cid != UNCLUSTERED_LABEL:
             new_groups.setdefault(cid, set()).add(sym)
 
     if not prev_groups or not new_groups:
-        return dict(new_map)
+        return dict(clean_new)
 
     prev_ids = sorted(prev_groups.keys())
     new_ids = sorted(new_groups.keys())
@@ -309,7 +340,7 @@ def align_clusters_hungarian(
 
     return {
         sym: (UNCLUSTERED_LABEL if cid == UNCLUSTERED_LABEL else rename[cid])
-        for sym, cid in new_map.items()
+        for sym, cid in clean_new.items()
     }
 
 
@@ -452,6 +483,10 @@ class DeterministicStockClusterer:
     ) -> StockClusterSnapshot:
         """Fit stock clusters using strictly causal data ``date <= asof_date``."""
         ts = pd.Timestamp(asof_date)
+        if pd.isna(ts):
+            raise ValueError("asof_date must not be NaT")
+        if ts.tzinfo is not None:
+            raise ValueError("asof_date must be timezone-naive")
         reject_bool_numeric(returns_wide, "returns_wide")
         if market_returns is not None:
             reject_bool_numeric(market_returns, "market_returns")
@@ -467,6 +502,10 @@ class DeterministicStockClusterer:
             )
 
         idx = pd.to_datetime(returns_wide.index)
+        if idx.tz is not None:
+            raise ValueError("returns_wide must have a timezone-naive date index")
+        if idx.isna().any():
+            raise ValueError("returns_wide date index must not contain NaT values")
         if idx.has_duplicates:
             raise ValueError("returns_wide contains duplicate date index labels")
         if returns_wide.columns.astype(str).has_duplicates:
@@ -530,7 +569,12 @@ class DeterministicStockClusterer:
         # v11.1 Cross-sectional OLS residualization (SW-L1 + ln(circ_mv) + 4-MAD winsor)
         if industry_map is not None or log_circ_mv is not None or self.cfg.winsorize_mad > 0.0:
             ind_list = (
-                [str(industry_map.get(s, "")) for s in clustered_syms]
+                [
+                    ""
+                    if (raw_ind is None or pd.isna(raw_ind))
+                    else str(raw_ind).strip()
+                    for raw_ind in (industry_map.get(s, "") for s in clustered_syms)
+                ]
                 if industry_map is not None
                 else None
             )
@@ -543,7 +587,7 @@ class DeterministicStockClusterer:
                 mv_arr = np.array(
                     [
                         float(v)
-                        if (v is not None and not isinstance(v, bool) and np.isfinite(float(v)))
+                        if (v is not None and not isinstance(v, (bool, np.bool_)) and np.isfinite(float(v)))
                         else np.nan
                         for v in (mv_lookup.get(s, np.nan) for s in clustered_syms)
                     ],
@@ -558,17 +602,28 @@ class DeterministicStockClusterer:
 
         # Residualize against market return to isolate thematic/style co-movement
         if self.cfg.remove_market_beta:
+            def _safe_row_nanmean(arr: np.ndarray) -> np.ndarray:
+                out_mean = np.full(arr.shape[0], np.nan, dtype=np.float64)
+                valid_rows = np.any(np.isfinite(arr), axis=1)
+                if np.any(valid_rows):
+                    out_mean[valid_rows] = np.nanmean(arr[valid_rows], axis=1)
+                return out_mean
+
             if market_returns is not None and not market_returns.empty:
                 mkt_clean = market_returns.copy()
                 mkt_clean.index = pd.to_datetime(mkt_clean.index)
+                if mkt_clean.index.tz is not None:
+                    raise ValueError("market_returns must have a timezone-naive date index")
+                if mkt_clean.index.isna().any():
+                    raise ValueError("market_returns date index must not contain NaT values")
                 if not mkt_clean.index.is_unique:
                     mkt_clean = mkt_clean[~mkt_clean.index.duplicated(keep="last")]
                 mkt_series = mkt_clean.reindex(window_df.index).astype(np.float64)
                 mkt = mkt_series.to_numpy(dtype=np.float64)
                 if np.isfinite(mkt).sum() < min_obs:
-                    mkt = np.nanmean(mat, axis=1)
+                    mkt = _safe_row_nanmean(mat)
             else:
-                mkt = np.nanmean(mat, axis=1)
+                mkt = _safe_row_nanmean(mat)
 
             mkt_finite = np.isfinite(mkt)
             if mkt_finite.sum() >= 10 and not is_constant_1d(mkt[mkt_finite]):
@@ -742,6 +797,7 @@ def neutralize_by_group(
         return factor_frame.copy()
 
     min_group_size = require_int(min_group_size, "min_group_size", min_value=1)
+    reject_bool_numeric(factor_frame, "factor_frame")
     if factor_frame.index.astype(str).has_duplicates:
         raise ValueError("factor_frame contains duplicate symbol labels")
     df = factor_frame.apply(pd.to_numeric, errors="coerce").astype(np.float64)

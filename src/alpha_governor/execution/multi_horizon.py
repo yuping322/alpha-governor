@@ -6,6 +6,7 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
 from .._validation import require_bool, require_float, require_int
@@ -326,8 +327,16 @@ def compute_account_net_trades(
     for sym in sorted(set(current_weights.keys()) | set(target_weights.keys())):
         raw_t = target_weights.get(sym, 0.0)
         raw_c = current_weights.get(sym, 0.0)
-        t_val = float(raw_t) if (not isinstance(raw_t, bool) and math.isfinite(float(raw_t))) else 0.0
-        c_val = float(raw_c) if (not isinstance(raw_c, bool) and math.isfinite(float(raw_c))) else 0.0
+        t_val = (
+            float(raw_t)
+            if (raw_t is not None and not isinstance(raw_t, (bool, np.bool_)) and math.isfinite(float(raw_t)))
+            else 0.0
+        )
+        c_val = (
+            float(raw_c)
+            if (raw_c is not None and not isinstance(raw_c, (bool, np.bool_)) and math.isfinite(float(raw_c)))
+            else 0.0
+        )
         delta = t_val - c_val
         if abs(delta) > thresh:
             trades[sym] = delta

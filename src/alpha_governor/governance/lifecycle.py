@@ -158,9 +158,14 @@ class LifecycleManager:
         """Resolve per-group data health flag (defaults to True when omitted)."""
         if data_health_ok is None:
             return True
-        if isinstance(data_health_ok, bool):
-            return data_health_ok
-        return bool(data_health_ok.get(group, True))
+        if isinstance(data_health_ok, (bool, np.bool_)):
+            return bool(data_health_ok)
+        if group not in data_health_ok:
+            return True
+        raw_flag = data_health_ok[group]
+        if raw_flag is None or (not isinstance(raw_flag, (bool, np.bool_)) and bool(pd.isna(raw_flag))):
+            return False
+        return bool(raw_flag)
 
     def _record_transition(
         self,
@@ -217,6 +222,8 @@ class LifecycleManager:
         # Ensure any groups present in metrics_df or data_health_ok are registered.
         observed_groups: set[str] = set(self.states.keys())
         if metrics_df is not None and not metrics_df.empty:
+            if metrics_df.index.astype(str).has_duplicates:
+                raise ValueError("metrics_df contains duplicate group index labels")
             observed_groups.update(str(idx) for idx in metrics_df.index)
         if isinstance(data_health_ok, Mapping):
             observed_groups.update(str(k) for k in data_health_ok)

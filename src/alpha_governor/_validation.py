@@ -102,7 +102,7 @@ def sanitize_finite_weights(
         return {}
     out: dict[str, float] = {}
     for k, v in weights.items():
-        if v is None or isinstance(v, bool):
+        if v is None or isinstance(v, (bool, np.bool_)):
             continue
         fv = float(v)
         if not math.isfinite(fv):
