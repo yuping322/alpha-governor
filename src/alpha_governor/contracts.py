@@ -276,6 +276,18 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed in manifest: {token!r}")
 
 
+def _reject_non_finite_values(obj: Any, path: str = "manifest") -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float not allowed in {path}: {obj!r}")
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            _reject_non_finite_values(v, f"{path}[{k!r}]")
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            _reject_non_finite_values(v, f"{path}[{i}]")
+
+
 def compute_manifest_sha256(manifest: Mapping[str, Any]) -> str:
     """Compute canonical SHA-256 digest of a ``factor_manifest`` payload.
 
@@ -322,10 +334,14 @@ def load_factor_metas_from_manifest(
     if not isinstance(require_sha256, bool):
         raise TypeError(f"require_sha256 must be a bool; got {require_sha256!r}")
 
+    if require_sha256 and not verify_sha256:
+        raise ValueError("require_sha256=True cannot be combined with verify_sha256=False")
+
     if isinstance(path_or_dict, (str, Path)):
         raw_text = Path(path_or_dict).read_text(encoding="utf-8")
         data = json.loads(raw_text, parse_constant=_reject_json_constant)
     elif isinstance(path_or_dict, Mapping):
+        _reject_non_finite_values(path_or_dict)
         data = dict(path_or_dict)
     else:
         raise TypeError(
@@ -439,8 +455,15 @@ def load_factor_metas_from_manifest(
         else:
             family = default_family
 
+        manifest_bw = entry.get("base_weight")
         if base_weight_map and fid in base_weight_map:
             base_weight = base_weight_map[fid]
+        elif manifest_bw is not None:
+            base_weight = _require_finite_float(manifest_bw, f"{fid}.base_weight")
+            if base_weight < 0.0:
+                raise ValueError(
+                    f"Factor {fid!r} has invalid base_weight {base_weight!r}; expected >= 0"
+                )
         else:
             base_weight = (
                 1.0 if route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME") else 0.0
@@ -477,16 +500,40 @@ def load_factor_metas_from_manifest(
         else:
             half_life_days = float(best_horizon)
 
-        raw_targets = entry.get("target_regimes") or ()
-        if isinstance(raw_targets, (str, bytes)):
+        if pool_id is not None:
+            entry_pools = allowed_pools
+        else:
+            raw_pools = entry.get("allowed_pools")
+            if raw_pools is None:
+                entry_pools = frozenset()
+            elif isinstance(raw_pools, (str, bytes)) or not isinstance(raw_pools, Collection):
+                raise TypeError(f"Factor {fid!r} allowed_pools must be a collection of pool IDs")
+            else:
+                entry_pools = frozenset(
+                    _require_non_empty_str(p, f"{fid}.allowed_pools entry") for p in raw_pools
+                )
+
+        raw_targets = entry.get("target_regimes")
+        if raw_targets is None:
+            target_regimes = frozenset()
+        elif isinstance(raw_targets, (str, bytes)) or not isinstance(raw_targets, Collection):
             raise TypeError(f"Factor {fid!r} target_regimes must be a list/collection")
-        target_regimes = frozenset(str(r).strip().upper() for r in raw_targets if str(r).strip())
+        else:
+            cleaned_targets: list[str] = []
+            for r in raw_targets:
+                if not isinstance(r, str):
+                    raise TypeError(f"Factor {fid!r} target_regimes entries must be str; got {r!r}")
+                if r.strip():
+                    cleaned_targets.append(r.strip().upper())
+            target_regimes = frozenset(cleaned_targets)
 
         cond_icir = entry.get("conditional_icir_by_regime")
         if cond_icir is not None and not isinstance(cond_icir, Mapping):
             raise ValueError(f"Factor {fid!r} conditional_icir_by_regime must be a mapping")
 
         off_floor = entry.get("off_regime_floor_ic")
+        raw_valid_regime = entry.get("valid_regime")
+        valid_regime = "" if raw_valid_regime is None else raw_valid_regime
 
         metas.append(
             FactorMeta(
@@ -495,7 +542,7 @@ def load_factor_metas_from_manifest(
                 half_life_days=half_life_days,
                 base_weight=base_weight,
                 regime_affinity=regime_affinity,
-                allowed_pools=allowed_pools,
+                allowed_pools=entry_pools,
                 neutralize_mode=neutralize_mode,
                 route=route,  # type: ignore[arg-type]
                 direction=direction,  # type: ignore[arg-type]
@@ -503,7 +550,7 @@ def load_factor_metas_from_manifest(
                 target_regimes=target_regimes,
                 conditional_icir_by_regime=cond_icir,
                 off_regime_floor_ic=off_floor,
-                valid_regime=str(entry.get("valid_regime") or ""),
+                valid_regime=valid_regime,
                 eval_window_days=(
                     _require_strict_int(
                         entry["eval_window_days"], f"factors[{fid!r}].eval_window_days"

@@ -11,6 +11,7 @@ governor allocator (not in the stateless factor-evaluation library):
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -45,8 +46,12 @@ def validate_and_sort_time_series(
             raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
         for col, dtype in zip(obj.columns, obj.dtypes, strict=True):
             _validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
+        arr_check = obj.to_numpy(dtype=np.float64, copy=False)
     else:
         _validate_real_numeric_dtype(obj.dtype, name)
+        arr_check = obj.to_numpy(dtype=np.float64, copy=False)
+    if arr_check.size > 0 and np.isinf(arr_check).any():
+        raise ValueError(f"Parameter '{name}' must not contain infinite (+/-inf) values.")
     if isinstance(idx, pd.DatetimeIndex):
         if idx.tz is not None:
             raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
@@ -159,6 +164,14 @@ def shrunk_ir_weights(
     n_rows = vals.shape[0]
     w_out = np.empty((n_rows, n_cols), dtype=np.float64)
     prev_w = np.full(n_cols, 1.0 / float(n_cols), dtype=np.float64)
+    warned_fallback = False
+
+    def _safe_ir(arr: np.ndarray) -> float:
+        scale = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+        if scale > 1e100:
+            scaled = arr / scale
+            return float(scaled.mean()) / (float(scaled.std(ddof=1)) + 1e-8 / scale)
+        return float(arr.mean()) / (float(arr.std(ddof=1)) + 1e-8)
 
     for t in range(n_rows):
         end = t - lag + 1
@@ -174,12 +187,10 @@ def shrunk_ir_weights(
             if col_h.size < min_periods:
                 raw_ir[j] = 0.0
                 continue
-            sd_exp = float(col_h.std(ddof=1))
-            ir_exp = float(col_h.mean()) / (sd_exp + 1e-8)
+            ir_exp = _safe_ir(col_h)
             sub_r = col_h[-rolling_window:] if col_h.size >= rolling_window else col_h
             if sub_r.size >= min(4, min_periods):
-                sd_r = float(sub_r.std(ddof=1))
-                ir_rol = float(sub_r.mean()) / (sd_r + 1e-8)
+                ir_rol = _safe_ir(sub_r)
             else:
                 ir_rol = ir_exp
             shrunk = expanding_weight * ir_exp + (1.0 - expanding_weight) * ir_rol
@@ -187,6 +198,13 @@ def shrunk_ir_weights(
 
         ir_sum = float(raw_ir.sum())
         if ir_sum <= 1e-12:
+            if not warned_fallback:
+                warnings.warn(
+                    "shrunk_ir_weights: all shrunk IRs are <= 0; falling back to equal target weights",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                warned_fallback = True
             target = np.full(n_cols, 1.0 / float(n_cols), dtype=np.float64)
         else:
             target = raw_ir / ir_sum
@@ -238,6 +256,11 @@ def cluster_capped_weights(
         raw[k] = fv
     total = sum(raw.values())
     if total <= 1e-12:
+        warnings.warn(
+            "cluster_capped_weights: total input weight <= 1e-12; falling back to equal weights before capping",
+            UserWarning,
+            stacklevel=2,
+        )
         n = len(raw)
         raw = dict.fromkeys(raw, 1.0 / n)
     else:
@@ -412,8 +435,15 @@ def compute_shrunk_ir(mat: np.ndarray, shrinkage_k: float = 12.0) -> np.ndarray:
         m = np.isfinite(v)
         cnt = int(m.sum())
         if cnt >= 6:
-            mu = float(np.mean(v[m]))
-            sd = float(np.std(v[m])) + 1e-6
+            valid_v = v[m]
+            scale = float(np.max(np.abs(valid_v)))
+            if scale > 1e100:
+                valid_v = valid_v / scale
+                mu = float(np.mean(valid_v))
+                sd = float(np.std(valid_v)) + 1e-6 / scale
+            else:
+                mu = float(np.mean(valid_v))
+                sd = float(np.std(valid_v)) + 1e-6
             shrink = np.sqrt(cnt / (cnt + shrinkage_k))
             ir[f] = (mu / sd) * shrink
     return ir
@@ -474,15 +504,32 @@ def _enforce_simplex_caps(
 ) -> np.ndarray:
     """Enforce single-factor and family caps on the simplex over active factors."""
     w = np.where(active_mask, np.maximum(w, 0.0), 0.0).astype(np.float64)
+    if not np.any(active_mask):
+        return w
+
+    max_capacity = sum(
+        min(int(np.sum((f2fam == fam_idx) & active_mask)) * factor_cap, family_cap)
+        for fam_idx in range(n_fam)
+    )
+    if max_capacity < 1.0 - 1e-9:
+        warnings.warn(
+            f"_enforce_simplex_caps: infeasible caps on active subset "
+            f"(max_capacity={max_capacity:.6f} < 1.0 for factor_cap={factor_cap:.4f}, "
+            f"family_cap={family_cap:.4f}); relaxing caps proportionally",
+            UserWarning,
+            stacklevel=2,
+        )
+        scale = 1.0 / max(max_capacity, 1e-12)
+        factor_cap = min(1.0, factor_cap * scale)
+        family_cap = min(1.0, family_cap * scale)
+
     total = float(w.sum())
     if total <= 1e-12:
-        if not np.any(active_mask):
-            return w
         w = active_mask.astype(np.float64)
-        return w / float(w.sum())
+        total = float(w.sum())
     w /= total
 
-    for _ in range(30):
+    for _ in range(100):
         changed = False
         over = w > factor_cap + 1e-12
         if np.any(over):
@@ -503,7 +550,16 @@ def _enforce_simplex_caps(
             if s > family_cap + 1e-12:
                 excess = s - family_cap
                 w[idx] *= family_cap / s
-                other = (~idx) & active_mask & (w < factor_cap - 1e-12)
+                fam_has_room = np.zeros(len(w), dtype=bool)
+                for other_fam in range(n_fam):
+                    if other_fam == fam_idx:
+                        continue
+                    o_idx = (f2fam == other_fam) & active_mask
+                    if np.any(o_idx) and float(w[o_idx].sum()) < family_cap - 1e-12:
+                        fam_has_room |= o_idx
+                other = (~idx) & active_mask & fam_has_room & (w < factor_cap - 1e-12)
+                if not np.any(other):
+                    other = (~idx) & active_mask & (w < factor_cap - 1e-12)
                 if np.any(other):
                     denom = float(w[other].sum())
                     if denom > 1e-12:
@@ -562,9 +618,13 @@ def project_capped_weights(
         w = w * pen
 
     if w.sum() <= 1e-12:
+        warnings.warn(
+            "project_capped_weights: no positive shrunk IR among active factors; "
+            "falling back to capped equal weights",
+            UserWarning,
+            stacklevel=2,
+        )
         w = active_mask.astype(np.float64)
-        return pd.Series(w / max(float(w.sum()), 1.0), index=ids, dtype=np.float64)
-
     w /= w.sum()
     fam_labels = sorted({str(family_map.get(fid, fid)) for fid in ids})
     fam_to_int = {lbl: idx for idx, lbl in enumerate(fam_labels)}

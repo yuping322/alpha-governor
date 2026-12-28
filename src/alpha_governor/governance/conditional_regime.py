@@ -435,7 +435,13 @@ def evaluate_conditional_regime(
     cfg.validate()
     if isinstance(target_regimes, (str, bytes)):
         raise TypeError("target_regimes must be a sequence of regime strings, not a bare string.")
-    targets = tuple(sorted({str(r).strip().upper() for r in target_regimes if str(r).strip()}))
+    cleaned_targets: list[str] = []
+    for r in target_regimes:
+        if not isinstance(r, str):
+            raise TypeError(f"target_regimes entries must be str; got {r!r}")
+        if r.strip():
+            cleaned_targets.append(r.strip().upper())
+    targets = tuple(sorted(set(cleaned_targets)))
     if not targets:
         raise ValueError("target_regimes must contain at least one non-empty regime label.")
 

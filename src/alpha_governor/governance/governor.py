@@ -8,6 +8,7 @@ or ``UnifiedGovernorConfig``.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -344,6 +345,11 @@ class UnifiedAlphaGovernor:
         )
         live_weights = {fid: eligible[fid] for fid in live_ids}
         if not live_weights:
+            warnings.warn(
+                "UnifiedAlphaGovernor: no eligible live factors for static_prior weights; returning empty Series",
+                UserWarning,
+                stacklevel=2,
+            )
             return pd.Series(dtype=np.float64)
 
         vz = regime.mkt_vol_z if (regime is not None and mkt_vol_z is None) else mkt_vol_z
@@ -389,12 +395,23 @@ class UnifiedAlphaGovernor:
                 f"long_ex_df={len(long_ex_df)}, veto_ex_df={len(veto_ex_df)}"
             )
         if not live_ids:
+            warnings.warn(
+                "UnifiedAlphaGovernor: no live factors available; returning zero weights",
+                UserWarning,
+                stacklevel=2,
+            )
             zeros = pd.Series(0.0, index=self.factor_ids, dtype=np.float64)
             return zeros, zeros.copy()
 
         cutoff = t - (self.cfg.horizon_days + 1)
         g_exp = [gi for gi, s in enumerate(signal_days) if s <= cutoff]
         if len(g_exp) < 6:
+            warnings.warn(
+                f"UnifiedAlphaGovernor: fewer than 6 causal observations ({len(g_exp)}); "
+                "falling back to uniform warmup weights",
+                UserWarning,
+                stacklevel=2,
+            )
             live_set = set(live_ids)
             uni = np.array(
                 [1.0 if fid in live_set else 0.0 for fid in self.factor_ids], dtype=np.float64
