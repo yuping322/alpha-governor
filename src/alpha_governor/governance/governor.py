@@ -46,7 +46,7 @@ from .weights import (
 
 WeightMode = Literal["static_prior", "causal_shrunk_ir"]
 _ALPHA_RANKING_ROUTES: frozenset[str] = frozenset(
-    {"MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"}
+    {"MAIN_POOL", "CONDITIONAL_REGIME"}
 )
 
 
@@ -224,6 +224,7 @@ class UnifiedAlphaGovernor:
         self.lifecycle_manager: LifecycleManager | None = lifecycle_manager
         self.tilter = BoundedRegimeTilter(self.cfg.regime_tilt_min, self.cfg.regime_tilt_max)
 
+        self._latest_day: dict[str, int] = {}
         self._global_state = _CausalPoolState()
         self._meta_states: dict[str, _CausalPoolState] = {
             META_LOW_VOL: _CausalPoolState(),
@@ -236,22 +237,24 @@ class UnifiedAlphaGovernor:
 
     def _is_alpha_ranking_eligible(self, fid: str, regime: RegimeState | None) -> bool:
         meta = self.factor_meta.get(fid)
-        if meta is not None:
-            # Conditional factors need contemporaneous state. With a known
-            # regime the existing tilter still controls off-regime damping.
-            if meta.route == "CONDITIONAL_REGIME" and (
-                not meta.gate6_pass or not meta.target_regimes or regime is None
-                or not regime.has_four_axis_state
-            ):
-                return False
-            if meta.route not in _ALPHA_RANKING_ROUTES:
-                return False
-            if (
-                self.cfg.enforce_pool_allowlist
-                and self.cfg.pool_id is not None
-                and not meta.is_allowed_in_pool(self.cfg.pool_id)
-            ):
-                return False
+        # REGIME_SCOPED records a historical sample, not a live activation rule.
+        if meta is None:
+            return False
+        # Conditional factors need contemporaneous state. With a known
+        # regime the existing tilter still controls off-regime damping.
+        if meta.route == "CONDITIONAL_REGIME" and (
+            not meta.gate6_pass or not meta.target_regimes or regime is None
+            or not regime.has_four_axis_state
+        ):
+            return False
+        if meta.route not in _ALPHA_RANKING_ROUTES:
+            return False
+        if (
+            self.cfg.enforce_pool_allowlist
+            and self.cfg.pool_id is not None
+            and not meta.is_allowed_in_pool(self.cfg.pool_id)
+        ):
+            return False
         return True
 
     def _resolve_active_ids(
@@ -265,7 +268,7 @@ class UnifiedAlphaGovernor:
         cand = [str(x) for x in candidate_ids]
         if explicit_active_ids is not None:
             allowed = {str(x) for x in explicit_active_ids}
-            return [fid for fid in cand if fid in allowed]
+            cand = [fid for fid in cand if fid in allowed]
 
         if self.lifecycle_manager is not None and self.cfg.use_lifecycle_gate:
             if metrics_df is not None or data_health_ok is not None:
@@ -529,6 +532,8 @@ class UnifiedAlphaGovernor:
     ) -> tuple[pd.Series, pd.Series, dict[str, tuple[pd.Series, pd.Series]]]:
         """Compute strictly causal shrunk-IR weights with crowding discount and optional meta-clusters."""
         t = require_int(t, "t")
+        if t < self._latest_day.get(pool_key, t):
+            raise ValueError("Cannot rewind causal weights for this pool. Replay with a fresh governor.")
         reject_bool_numeric(long_ex_df, "long_ex_df")
         reject_bool_numeric(veto_ex_df, "veto_ex_df")
         alpha_candidates = [fid for fid in self.factor_ids if self._is_alpha_ranking_eligible(fid, regime)]
@@ -550,6 +555,7 @@ class UnifiedAlphaGovernor:
             corr_matrix=corr_matrix,
         )
 
+        self._latest_day[pool_key] = t
         if self.cfg.use_crowding_discount and crowding_pct is not None and not crowding_pct.empty:
             wl = self._project_caps(self._maybe_discount_crowding(wl, crowding_pct), live_ids)
             wv = self._project_caps(self._maybe_discount_crowding(wv, crowding_pct), live_ids)
@@ -695,10 +701,11 @@ class UnifiedAlphaGovernor:
             used_weights = {str(k): float(v) for k, v in w_series.items() if float(v) > 0.0}
         else:
             clean_w = sanitize_finite_weights(weights, require_positive=True)
+            active = set(self._resolve_active_ids(asof_date, list(alpha_inputs), explicit_active_ids=active_ids))
             raw_w = {
                 k: v
                 for k, v in clean_w.items()
-                if k in alpha_inputs and self._is_alpha_ranking_eligible(k, regime)
+                if k in active and self._is_alpha_ranking_eligible(k, regime)
             }
             tot = sum(raw_w.values())
             used_weights = {k: v / tot for k, v in raw_w.items()} if tot > 1e-12 else {}

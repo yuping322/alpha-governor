@@ -224,8 +224,9 @@ def test_static9_endogenous_corr_penalty_and_tilter_extremes() -> None:
     # Correlation penalty: singular, non-PSD, all-NaN, 1x1, non-square fail-closed
     c_sing = pd.DataFrame(np.ones((4, 4)), index=list("ABCD"), columns=list("ABCD"))
     assert np.all(np.isfinite(compute_correlation_penalty(c_sing).to_numpy()))
-    c_nonpsd = pd.DataFrame(np.full((4, 4), -0.9), index=list("ABCD"), columns=list("ABCD"))
-    np.fill_diagonal(c_nonpsd.values, 1.0)
+    matrix = np.full((4, 4), -0.9)
+    np.fill_diagonal(matrix, 1.0)
+    c_nonpsd = pd.DataFrame(matrix, index=list("ABCD"), columns=list("ABCD"))
     assert np.all(np.isfinite(compute_correlation_penalty(c_nonpsd).to_numpy()))
     c_nan = pd.DataFrame(np.nan, index=list("AB"), columns=list("AB"))
     np.testing.assert_allclose(compute_correlation_penalty(c_nan).to_numpy(), 1.0)

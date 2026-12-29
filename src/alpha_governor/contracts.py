@@ -329,7 +329,7 @@ def load_factor_metas_from_manifest(
     allowed_routes: Collection[AdmittedRoute] | None = None,
     require_gate6_pass: bool = False,
     verify_sha256: bool = True,
-    require_sha256: bool = False,
+    require_sha256: bool | None = None,
 ) -> list[FactorMeta]:
     """Parse and strictly validate a ``factor_manifest/1.0`` artifact into ``FactorMeta`` objects."""
     _require_regime_affinity(default_regime_affinity, "default_regime_affinity")
@@ -339,7 +339,7 @@ def load_factor_metas_from_manifest(
         raise TypeError(f"require_gate6_pass must be a bool; got {require_gate6_pass!r}")
     if not isinstance(verify_sha256, bool):
         raise TypeError(f"verify_sha256 must be a bool; got {verify_sha256!r}")
-    if not isinstance(require_sha256, bool):
+    if require_sha256 is not None and not isinstance(require_sha256, bool):
         raise TypeError(f"require_sha256 must be a bool; got {require_sha256!r}")
 
     if require_sha256 and not verify_sha256:
@@ -450,6 +450,14 @@ def load_factor_metas_from_manifest(
                 f"Factor {fid!r} has non-bool gate6_pass {gate6_pass!r}"
             )
 
+        if "eval_window_days" in entry and _require_strict_int(entry["eval_window_days"], "eval_window_days") < 1:
+            raise ValueError("eval_window_days must be >= 1")
+        if route == "REGIME_SCOPED" or "valid_regime" in entry:
+            if not isinstance(entry.get("valid_regime"), str):
+                raise TypeError("valid_regime must be a string")
+            _require_non_empty_str(entry["valid_regime"], "valid_regime")
+        if route == "MAIN_POOL" and not gate6_pass:
+            continue
         if route_filter is not None and route not in route_filter:
             continue
         if require_gate6_pass and not gate6_pass:
@@ -584,6 +592,9 @@ def load_factor_metas_from_manifest(
             )
         )
 
+    if (verify_sha256 and require_sha256 is None and schema_ver == SCHEMA_VERSION_MANIFEST_V1_1
+            and "manifest_sha256" not in data):
+        raise ValueError("Manifest missing required manifest_sha256 digest")
     return metas
 
 
