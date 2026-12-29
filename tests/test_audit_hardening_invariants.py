@@ -506,8 +506,8 @@ def test_contracts_strict_fail_closed_fields() -> None:
 
     bad_manifest = {
         "schema_version": SCHEMA_VERSION_MANIFEST_V1,
-        "factor_compute_commit": "abc",
-        "factor_evaluation_commit": "def",
+        "factor_compute_commit": "abc1111",
+        "factor_evaluation_commit": "def1111",
         "generated_at": "2026-12-26T00:00:00Z",
         "factors": {
             "f1": {

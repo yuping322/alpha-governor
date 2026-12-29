@@ -134,8 +134,8 @@ def test_causal_four_axis_regime_classifier_hysteresis() -> None:
 def test_conditional_regime_manifest_and_tilter() -> None:
     manifest = {
         "schema_version": SCHEMA_VERSION_MANIFEST_V1,
-        "factor_compute_commit": "abc123",
-        "factor_evaluation_commit": "def456",
+        "factor_compute_commit": "abc1231",
+        "factor_evaluation_commit": "def4561",
         "generated_at": "2026-12-21T00:00:00Z",
         "factors": {
             "f_main": {"route": "MAIN_POOL", "direction": 1, "best_horizon": 20, "gate6_pass": True},
@@ -640,8 +640,8 @@ def test_v11_1_round11_manifest_regime_scoped_lifecycle_and_weights() -> None:
     # 1. REGIME_SCOPED route loaded from manifest receives base_weight=1.0 (not 0.0)
     payload = {
         "schema_version": SCHEMA_VERSION_MANIFEST_V1,
-        "factor_compute_commit": "abc123",
-        "factor_evaluation_commit": "def456",
+        "factor_compute_commit": "abc1231",
+        "factor_evaluation_commit": "def4561",
         "generated_at": "2026-12-22T00:00:00Z",
         "factors": {
             "f_scoped": {

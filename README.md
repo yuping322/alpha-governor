@@ -24,3 +24,12 @@ src/alpha_governor/
 pip install -e ".[dev]"
 pytest -v
 ```
+
+### Conditional state validity
+
+All four finite axes are required to activate a conditional factor. A gap
+interrupts pending confirmations and returns an incomplete state. Supply
+a fresh observation for each decision. A previously confirmed label cannot
+substitute for missing axes. Real zeroes still represent valid observations.
+Manifest ingestion requires both source commits (7–40 hex digits per nonzero
+Git identifiers) and a timezone-aware generation time.

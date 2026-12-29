@@ -2,7 +2,10 @@
 
 import pytest
 
-from alpha_governor.contracts import compute_manifest_sha256, load_factor_metas_from_manifest
+from alpha_governor.contracts import (
+    compute_manifest_sha256,
+    load_factor_metas_from_manifest,
+)
 
 
 def manifest():

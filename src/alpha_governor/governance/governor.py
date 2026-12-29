@@ -249,13 +249,11 @@ class UnifiedAlphaGovernor:
             return False
         if meta.route not in _ALPHA_RANKING_ROUTES:
             return False
-        if (
+        return not (
             self.cfg.enforce_pool_allowlist
             and self.cfg.pool_id is not None
             and not meta.is_allowed_in_pool(self.cfg.pool_id)
-        ):
-            return False
-        return True
+        )
 
     def _resolve_active_ids(
         self,

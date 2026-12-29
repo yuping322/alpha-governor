@@ -125,10 +125,22 @@ class CausalAShareRegimeClassifier:
         ):
             if isinstance(axis_val, bool) or not isinstance(axis_val, (int, float)):
                 raise TypeError(f"{axis_name} must be a real number (not bool); got {axis_val!r}")
-        bz = float(np.clip(breadth_z if np.isfinite(breadth_z) else 0.0, -3.0, 3.0))
-        sz = float(np.clip(size_spread_z if np.isfinite(size_spread_z) else 0.0, -3.0, 3.0))
-        cz = float(np.clip(concentration_z if np.isfinite(concentration_z) else 0.0, -3.0, 3.0))
-        vz = float(np.clip(vol_ts_z if np.isfinite(vol_ts_z) else 0.0, -3.0, 3.0))
+        if not all(np.isfinite(x) for x in (breadth_z, size_spread_z, concentration_z, vol_ts_z)):
+            # A data gap interrupts consecutive confirmations. Keep the last confirmed
+            # internal label, but never present it as a fresh observation.
+            self._pending_label = None
+            self._pending_days = 0
+            return RegimeState(
+                mkt_vol_z=mkt_vol_z, shibor_z=shibor_z, crowding_pct=crowding_pct,
+                breadth_z=breadth_z if np.isfinite(breadth_z) else None,
+                size_spread_z=size_spread_z if np.isfinite(size_spread_z) else None,
+                concentration_z=concentration_z if np.isfinite(concentration_z) else None,
+                vol_ts_z=vol_ts_z if np.isfinite(vol_ts_z) else None,
+            )
+        bz = float(np.clip(breadth_z, -3.0, 3.0))
+        sz = float(np.clip(size_spread_z, -3.0, 3.0))
+        cz = float(np.clip(concentration_z, -3.0, 3.0))
+        vz = float(np.clip(vol_ts_z, -3.0, 3.0))
 
         # One-sided stress score: elevated vol term structure + extreme concentration or breadth collapse
         stress_score = 0.55 * max(0.0, vz) + 0.30 * max(0.0, cz) + 0.35 * max(0.0, -bz)
