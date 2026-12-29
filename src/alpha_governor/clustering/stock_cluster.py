@@ -616,13 +616,6 @@ class DeterministicStockClusterer:
 
         # Residualize against market return to isolate thematic/style co-movement
         if self.cfg.remove_market_beta:
-            def _safe_row_nanmean(arr: np.ndarray) -> np.ndarray:
-                out_mean = np.full(arr.shape[0], np.nan, dtype=np.float64)
-                valid_rows = np.any(np.isfinite(arr), axis=1)
-                if np.any(valid_rows):
-                    out_mean[valid_rows] = np.nanmean(arr[valid_rows], axis=1)
-                return out_mean
-
             if market_returns is not None and not market_returns.empty:
                 validate_datetime_index(market_returns.index, "market_returns")
                 mkt_clean = market_returns.copy()
