@@ -803,3 +803,11 @@ def test_round6_overlay_overflow_and_lifecycle_monotonic_guards() -> None:
     assert s1 == s2
     with pytest.raises(ValueError, match="monotonically non-decreasing"):
         lm.update_states("2025-01-05", m_df)
+
+
+@pytest.mark.parametrize("cap", [1e-14, 1e-310])
+def test_relaxed_tiny_caps_preserve_total_weight(cap: float) -> None:
+    raw = pd.Series([1.0, 1.0], index=["A", "B"])
+    with pytest.warns(UserWarning, match="infeasible"):
+        result = project_capped_weights(raw, {}, factor_cap=cap)
+    np.testing.assert_allclose(result.to_numpy(), [0.5, 0.5])

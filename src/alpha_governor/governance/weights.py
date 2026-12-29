@@ -630,9 +630,10 @@ def _enforce_simplex_caps(
             UserWarning,
             stacklevel=2,
         )
-        scale = 1.0 / max(max_capacity, 1e-12)
-        eff_factor_cap = min(1.0, eff_factor_cap * scale)
-        eff_family_cap = min(1.0, eff_family_cap * scale)
+        # Divide directly so subnormal positive capacities neither lose
+        # exposure to an epsilon floor nor overflow via a reciprocal.
+        eff_factor_cap = min(eff_factor_cap, max_capacity) / max_capacity
+        eff_family_cap = min(eff_family_cap, max_capacity) / max_capacity
         fam_caps = np.minimum(eff_family_cap, fam_counts * eff_factor_cap)
 
     fam_raw = np.array([float(w_clean[m].sum()) for m in fam_members], dtype=np.float64)
