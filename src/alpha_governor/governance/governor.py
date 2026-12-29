@@ -417,6 +417,8 @@ class UnifiedAlphaGovernor:
                 UserWarning,
                 stacklevel=2,
             )
+            state.prev_long.pop(pool_key, None)
+            state.prev_veto.pop(pool_key, None)
             zeros = pd.Series(0.0, index=self.factor_ids, dtype=np.float64)
             return zeros, zeros.copy()
 

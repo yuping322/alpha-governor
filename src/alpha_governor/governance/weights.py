@@ -619,28 +619,21 @@ def _enforce_simplex_caps(
     eff_family_cap = float(family_cap)
     fam_caps = np.minimum(eff_family_cap, fam_counts * eff_factor_cap)
 
-    if float(fam_caps.sum()) < 1.0 - 1e-12:
+    max_capacity = float(fam_caps.sum())
+    if max_capacity < 1.0 - 1e-12:
         # Infeasible simplex (e.g., too few active factors/families for hard caps):
-        # minimally relax caps so full simplex exposure sums to 1.0 deterministically.
+        # proportionally relax caps so full simplex exposure sums to 1.0 deterministically.
         warnings.warn(
             f"_enforce_simplex_caps: infeasible caps on active subset "
-            f"(max_capacity={float(fam_caps.sum()):.6f} < 1.0 for factor_cap={eff_factor_cap:.4f}, "
+            f"(max_capacity={max_capacity:.6f} < 1.0 for factor_cap={eff_factor_cap:.4f}, "
             f"family_cap={eff_family_cap:.4f}); relaxing caps minimally",
             UserWarning,
             stacklevel=2,
         )
-        eff_factor_cap = max(eff_factor_cap, 1.0 / float(active_idx.size))
+        scale = 1.0 / max(max_capacity, 1e-12)
+        eff_factor_cap = min(1.0, eff_factor_cap * scale)
+        eff_family_cap = min(1.0, eff_family_cap * scale)
         fam_caps = np.minimum(eff_family_cap, fam_counts * eff_factor_cap)
-        if float(fam_caps.sum()) < 1.0 - 1e-12:
-            lo_fc, hi_fc = eff_family_cap, 1.0
-            for _ in range(64):
-                mid_fc = 0.5 * (lo_fc + hi_fc)
-                if float(np.minimum(mid_fc, fam_counts * eff_factor_cap).sum()) < 1.0:
-                    lo_fc = mid_fc
-                else:
-                    hi_fc = mid_fc
-            eff_family_cap = hi_fc
-            fam_caps = np.minimum(eff_family_cap, fam_counts * eff_factor_cap)
 
     fam_raw = np.array([float(w_clean[m].sum()) for m in fam_members], dtype=np.float64)
     fam_target = _waterfill_capped(fam_raw, fam_caps, target_sum=1.0)

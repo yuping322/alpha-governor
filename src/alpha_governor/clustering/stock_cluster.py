@@ -147,6 +147,8 @@ def residualize_returns_ols(
 
     # Build static design matrix X (n_stocks x p)
     cols: list[np.ndarray] = [np.ones(n_stocks, dtype=np.float64)]
+    if log_circ_mv is not None:
+        reject_bool_numeric(log_circ_mv, "log_circ_mv")
     if log_circ_mv is not None and log_circ_mv.size == n_stocks:
         mv = np.asarray(log_circ_mv, dtype=np.float64)
         fin_mv = np.isfinite(mv)

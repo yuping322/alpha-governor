@@ -136,6 +136,10 @@ def validate_and_sort_label_series(
         )
     idx = obj.index
     validate_datetime_index(idx, name)
+    if pd.api.types.is_bool_dtype(obj.dtype) or (
+        obj.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in obj)
+    ):
+        raise TypeError(f"Parameter '{name}' must contain string regime labels, not bool.")
     if len(idx) > 1 and not idx.is_monotonic_increasing:
         return obj.sort_index()
     return obj
